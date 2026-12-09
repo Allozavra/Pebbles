@@ -1,0 +1,871 @@
+"""
+Pebbles — lightweight desktop frog pond widget (Python + Tkinter + Pillow).
+"""
+
+import colorsys
+from datetime import datetime
+import glob
+import math
+import os
+import random
+import sys
+import tkinter as tk
+from PIL import Image, ImageDraw, ImageTk
+
+BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+EXPORT_DIR = os.path.join(BASE_DIR, "export")
+FROG_DIR = os.path.join(EXPORT_DIR, "frog")
+POND_DIR = os.path.join(EXPORT_DIR, "pond")
+
+SCALE = 2
+W, H = 320, 200
+WIN_W, WIN_H = W * SCALE, H * SCALE
+TRANSPARENT_KEY = "#ff00ff"  # Magenta key color for Windows window transparency
+
+# 24-hour pond color keyframes: (hour, water_rgb, ripple_rgb, splash_rgb)
+TIME_KEYFRAMES = [
+    (0.0,  (56,  78,  134), (138, 174, 232), (176, 206, 250)),  # Midnight
+    (5.5,  (148, 138, 186), (242, 210, 228), (255, 232, 240)),  # Dawn
+    (8.5,  (92,  194, 186), (212, 250, 244), (236, 255, 252)),  # Morning
+    (13.0, (76,  184, 224), (206, 244, 255), (235, 252, 255)),  # Noon
+    (18.0, (176, 140, 158), (252, 214, 182), (255, 234, 212)),  # Sunset
+    (21.0, (68,  96,  158), (158, 190, 240), (194, 218, 252)),  # Dusk
+    (24.0, (56,  78,  134), (138, 174, 232), (176, 206, 250)),  # Wrap to Midnight
+]
+
+
+def _hsv_rgb(h: float, s: float, v: float) -> tuple[int, int, int]:
+    r, g, b = colorsys.hsv_to_rgb(h % 1.0, max(0.0, min(1.0, s)), max(0.0, min(1.0, v)))
+    return int(r * 255), int(g * 255), int(b * 255)
+
+
+def generate_harmonious_palette() -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]:
+    """Generate a harmonious 3-color frog palette (Monochrome/Dyad/Triad)
+    across wide tonal moods (dark, light/pastel, muted/earthy, vivid) while keeping
+    saturation and brightness cohesive on the same frog."""
+    base_h = random.random()
+    mood = random.choice(("dark", "light", "muted", "vivid"))
+    scheme = random.choice(("monochrome", "dyad", "triad"))
+
+    if mood == "dark":
+        base_s = random.uniform(0.28, 0.62)
+        base_v = random.uniform(0.34, 0.56)
+        s2_mul, v2_off = 0.85, +0.16
+        s3_mul, v3_off = 1.05, +0.22
+    elif mood == "light":
+        base_s = random.uniform(0.12, 0.34)
+        base_v = random.uniform(0.84, 0.98)
+        s2_mul, v2_off = 1.25, -0.09
+        s3_mul, v3_off = 1.35, -0.14
+    elif mood == "muted":
+        base_s = random.uniform(0.08, 0.28)
+        base_v = random.uniform(0.52, 0.78)
+        s2_mul, v2_off = 0.90, +0.12
+        s3_mul, v3_off = 1.15, -0.10
+    else:  # vivid
+        base_s = random.uniform(0.48, 0.78)
+        base_v = random.uniform(0.74, 0.94)
+        s2_mul, v2_off = 0.82, +0.08
+        s3_mul, v3_off = 1.05, +0.04
+
+    if scheme == "monochrome":
+        h2 = base_h + random.uniform(-0.025, 0.025)
+        h3 = base_h + random.uniform(-0.035, 0.035)
+    elif scheme == "dyad":
+        h2 = base_h + 0.5
+        h3 = base_h + random.uniform(0.04, 0.08)
+    else:  # triad
+        h2 = base_h + 1.0 / 3.0
+        h3 = base_h + 2.0 / 3.0
+
+    c1 = _hsv_rgb(base_h, base_s, base_v)
+    c2 = _hsv_rgb(h2, min(0.88, base_s * s2_mul), max(0.25, min(0.98, base_v + v2_off)))
+    c3 = _hsv_rgb(h3, min(0.90, base_s * s3_mul), max(0.25, min(0.98, base_v + v3_off)))
+    return c1, c2, c3
+
+
+def _lerp_rgb(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    return (
+        int(c1[0] + (c2[0] - c1[0]) * t),
+        int(c1[1] + (c2[1] - c1[1]) * t),
+        int(c1[2] + (c2[2] - c1[2]) * t),
+    )
+
+
+def get_pond_colors_for_hour(hour: float):
+    hour = hour % 24.0
+    for i in range(len(TIME_KEYFRAMES) - 1):
+        h0, w0, r0, s0 = TIME_KEYFRAMES[i]
+        h1, w1, r1, s1 = TIME_KEYFRAMES[i + 1]
+        if h0 <= hour <= h1:
+            t = (hour - h0) / (h1 - h0) if h1 > h0 else 0.0
+            return _lerp_rgb(w0, w1, t), _lerp_rgb(r0, r1, t), _lerp_rgb(s0, s1, t)
+    _, w0, r0, s0 = TIME_KEYFRAMES[0]
+    return w0, r0, s0
+
+
+def get_max_luma(img: Image.Image) -> int:
+    src = img.convert("RGBA")
+    mx = max((r for r, _, _, a in src.getdata() if a > 0), default=255)
+    return mx if mx > 0 else 255
+
+
+def tint_grayscale(img: Image.Image, rgb: tuple[int, int, int], max_luma: int | None = None) -> Image.Image:
+    """Normalize grayscale luminance to its peak and tint cleanly, preserving alpha."""
+    r_t, g_t, b_t = rgb
+    src = img.convert("RGBA")
+    if max_luma is None:
+        max_luma = get_max_luma(src)
+    px = src.load()
+    w, h = src.size
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    opx = out.load()
+    for y in range(h):
+        for x in range(w):
+            r, _, _, a = px[x, y]
+            if a:
+                f = min(1.0, r / max_luma)
+                opx[x, y] = (int(r_t * f), int(g_t * f), int(b_t * f), a)
+    return out
+
+
+def composite_frog_layers(
+    body_img: Image.Image,
+    body_max_luma: int,
+    stencil_img: Image.Image,
+    eyes_img: Image.Image,
+    mouth_img: Image.Image,
+    mutation_img: Image.Image | None,
+    palette: tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
+) -> tuple[Image.Image, Image.Image]:
+    """Return (body_and_mutation_layer, crisp_face_layer) so face never distorts on breath."""
+    c_prim, c_sec, c_acc = palette
+    w, h = body_img.size
+    bpx = body_img.convert("RGBA").load()
+    spx = stencil_img.convert("RGBA").load()
+
+    body_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    fpx = body_layer.load()
+
+    for y in range(h):
+        for x in range(w):
+            br, _, _, ba = bpx[x, y]
+            if not ba:
+                continue
+            sr, sg, sb, sa = spx[x, y]
+            if sa:
+                if sr > 180 and sg < 100 and sb < 100:
+                    col = c_prim
+                elif sg > 180 and sr < 100 and sb < 100:
+                    col = c_sec
+                elif sb > 180 and sg > 180:
+                    col = c_acc
+                else:
+                    col = c_prim
+            else:
+                col = c_prim
+            f = min(1.0, br / body_max_luma)
+            fpx[x, y] = (int(col[0] * f), int(col[1] * f), int(col[2] * f), ba)
+
+    if mutation_img is not None:
+        mut_colored = tint_grayscale(mutation_img, c_acc)
+        body_layer.alpha_composite(mut_colored)
+
+    face_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    face_layer.alpha_composite(eyes_img.convert("RGBA"))
+    face_layer.alpha_composite(mouth_img.convert("RGBA"))
+
+    return body_layer, face_layer
+
+
+def load_folder_images(path: str) -> list[Image.Image]:
+    files = sorted(glob.glob(os.path.join(path, "*.png")))
+    return [Image.open(p).convert("RGBA") for p in files]
+
+
+def extract_effect_frames(sheet: Image.Image) -> list[Image.Image]:
+    """Extract centered animation frames cropped to their combined bounding box."""
+    n = max(1, sheet.size[0] // W)
+    raw_frames = [sheet.crop((i * W, 0, (i + 1) * W, H)) for i in range(n)]
+    x0, y0, x1, y1 = W, H, 0, 0
+    for fr in raw_frames:
+        bb = fr.getbbox()
+        if bb:
+            x0 = min(x0, bb[0])
+            y0 = min(y0, bb[1])
+            x1 = max(x1, bb[2])
+            y1 = max(y1, bb[3])
+    if x1 <= x0 or y1 <= y0:
+        return [Image.new("RGBA", (1, 1), (0, 0, 0, 0))]
+    return [fr.crop((x0, y0, x1, y1)) for fr in raw_frames]
+
+
+def make_shadow_sprite(w: int, h: int, alpha: int) -> Image.Image:
+    im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(im)
+    draw.ellipse((0, 0, w - 1, h - 1), fill=(18, 28, 48, alpha))
+    return im
+
+
+class EffectAnim:
+    def __init__(self, x: int, y: int, speed: int = 5):
+        self.x = x
+        self.y = y
+        self.frame = 0
+        self.tick = 0
+        self.speed = speed
+
+    def update(self, max_frames: int) -> bool:
+        self.tick += 1
+        if self.tick >= self.speed:
+            self.tick = 0
+            self.frame += 1
+        return self.frame < max_frames
+
+
+class SunGlint:
+    def __init__(self, x: int, y: int):
+        self.x = x
+        self.y = y
+        self.age = 0
+        self.max_age = random.randint(14, 28)
+
+    def update(self) -> bool:
+        self.age += 1
+        return self.age < self.max_age
+
+    def alpha(self) -> int:
+        t = math.sin(math.pi * self.age / self.max_age)
+        return int(170 * t)
+
+
+class ShootingStar:
+    def __init__(self, x: float, y: float):
+        self.x = x
+        self.y = y
+        self.vx = random.choice((-1, 1)) * random.uniform(2.6, 3.8)
+        self.vy = random.uniform(1.0, 1.8)
+        self.age = 0
+        self.max_age = random.randint(12, 18)
+
+    def update(self) -> bool:
+        self.x += self.vx
+        self.y += self.vy
+        self.age += 1
+        return self.age < self.max_age
+
+
+class Firefly:
+    def __init__(self, x: float, y: float):
+        self.x = x
+        self.y = y
+        self.phase = random.uniform(0, math.tau)
+        self.vx = random.uniform(-0.25, 0.25)
+        self.vy = random.uniform(-0.2, 0.2)
+
+    def update(self):
+        self.phase = (self.phase + 0.08) % math.tau
+        self.vx += random.uniform(-0.04, 0.04)
+        self.vy += random.uniform(-0.04, 0.04)
+        self.vx = max(-0.45, min(0.45, self.vx))
+        self.vy = max(-0.35, min(0.35, self.vy))
+        self.x = max(35.0, min(W - 35.0, self.x + self.vx))
+        self.y = max(40.0, min(H - 25.0, self.y + self.vy))
+
+
+class Frog:
+    # Subtle pixel-art breathing stages: (dw, dh, face_dy)
+    BREATH_STAGES = [
+        (-1,  1, -1),
+        ( 0,  0,  0),
+        ( 1, -1,  1),
+        ( 2, -2,  1),
+    ]
+    SQUISH_STAGE = ( 3, -3,  2)  # On press / sleeping: squished flat
+    DRAG_STAGE   = (-2,  3, -2)  # While dragged: stretched vertically
+
+    # Personality presets: (name, breath_speed_range, idle_range, hop_speed, hop_arc, cursor_mode, sleep_chance)
+    PERSONALITIES = [
+        ("curious", (0.055, 0.080), (50,  140), 0.09, 11.0, "toward", 0.08),
+        ("shy",     (0.065, 0.095), (65,  170), 0.11, 12.0, "away",   0.10),
+        ("chill",   (0.032, 0.050), (130, 300), 0.07,  8.5, "ignore", 0.22),
+        ("hyper",   (0.080, 0.115), (25,   85), 0.12, 14.0, "ignore", 0.04),
+        ("sleepy",  (0.025, 0.040), (160, 360), 0.06,  7.5, "ignore", 0.55),
+    ]
+
+    def __init__(self, body_layer: Image.Image, face_layer: Image.Image, x: float, y: float):
+        self.x = x
+        self.y = y
+        self.target_x = x
+        self.target_y = y
+        self.hop_t = 0.0
+        self.hopping = False
+        self.start_x = x
+        self.start_y = y
+
+        # Assign random personality
+        name, b_rng, i_rng, h_spd, h_arc, c_mode, s_chance = random.choice(self.PERSONALITIES)
+        self.personality = name
+        self.breath_phase = random.uniform(0, math.tau)
+        self.breath_speed = random.uniform(*b_rng)
+        self.idle_range = i_rng
+        self.hop_speed = h_spd
+        self.hop_arc = h_arc
+        self.cursor_mode = c_mode  # "toward" | "away" | "ignore"
+        self.sleep_chance = s_chance
+
+        self.sleeping = (name == "sleepy" and random.random() < 0.5)
+        self.sleep_timer = random.randint(180, 420) if self.sleeping else 0
+        self.idle_timer = random.randint(*self.idle_range)
+        self.cursor_cooldown = 0
+        self.interaction = "none"  # "none" | "pressed" | "dragged"
+
+        bw, bh = body_layer.size
+        self.frame_w = bw + 8
+        self.frame_h = bh + 8
+
+        def build_stage(dw: int, dh: int, face_dy: int) -> Image.Image:
+            frame = Image.new("RGBA", (self.frame_w, self.frame_h), (0, 0, 0, 0))
+            nw, nh = max(8, bw + dw), max(8, bh + dh)
+            squashed_body = body_layer.resize((nw, nh), Image.Resampling.NEAREST)
+            bx = (self.frame_w - nw) // 2
+            by = self.frame_h - nh
+            frame.alpha_composite(squashed_body, (bx, by))
+
+            fx = (self.frame_w - bw) // 2
+            fy = (self.frame_h - bh) + face_dy
+            frame.alpha_composite(face_layer, (fx, fy))
+            return frame
+
+        self.breath_frames = [build_stage(*st) for st in self.BREATH_STAGES]
+        self.squish_frame = build_stage(*self.SQUISH_STAGE)
+        self.drag_frame = build_stage(*self.DRAG_STAGE)
+
+    def hit_test(self, px: float, py: float) -> bool:
+        return abs(px - self.x) <= 13 and (self.y - 18) <= py <= (self.y + 10)
+
+    def wake_up(self):
+        self.sleeping = False
+        self.sleep_timer = 0
+        self.idle_timer = random.randint(*self.idle_range)
+
+    def start_hop(self, tx: float, ty: float):
+        self.sleeping = False
+        self.start_x, self.start_y = self.x, self.y
+        self.target_x, self.target_y = tx, ty
+        self.hop_t = 0.0
+        self.hopping = True
+
+    def update(
+        self,
+        valid_spots: list[tuple[int, int]],
+        spawn_ripple_cb,
+        cursor_pos: tuple[float, float] | None = None,
+    ):
+        if self.interaction != "none":
+            return
+
+        if self.cursor_cooldown > 0:
+            self.cursor_cooldown -= 1
+
+        # Sleeping: stays completely still and compressed
+        if self.sleeping:
+            self.sleep_timer -= 1
+            if self.sleep_timer <= 0:
+                self.wake_up()
+            return
+
+        self.breath_phase = (self.breath_phase + self.breath_speed) % math.tau
+
+        if self.hopping:
+            self.hop_t += self.hop_speed
+            if self.hop_t >= 1.0:
+                self.x = self.target_x
+                self.y = self.target_y
+                self.hopping = False
+                self.idle_timer = random.randint(*self.idle_range)
+                spawn_ripple_cb(int(self.x), int(self.y))
+            else:
+                t = self.hop_t
+                self.x = self.start_x + (self.target_x - self.start_x) * t
+                self.y = self.start_y + (self.target_y - self.start_y) * t
+            return
+
+        # React to cursor if curious or shy
+        if cursor_pos is not None and self.cursor_mode != "ignore" and self.cursor_cooldown == 0 and valid_spots:
+            cx, cy = cursor_pos
+            dist = math.hypot(cx - self.x, cy - self.y)
+            if self.cursor_mode == "away" and dist < 52:
+                # Hop away from cursor
+                farther = [
+                    p for p in valid_spots
+                    if 18 <= math.hypot(p[0] - self.x, p[1] - self.y) <= 70
+                    and math.hypot(p[0] - cx, p[1] - cy) > dist + 14
+                ]
+                if farther:
+                    tx, ty = random.choice(farther)
+                    spawn_ripple_cb(int(self.x), int(self.y))
+                    self.start_hop(tx, ty)
+                    self.cursor_cooldown = 35
+                    return
+            elif self.cursor_mode == "toward" and 24 < dist < 110 and random.random() < 0.08:
+                # Hop closer to cursor
+                closer = [
+                    p for p in valid_spots
+                    if 12 <= math.hypot(p[0] - self.x, p[1] - self.y) <= 55
+                    and math.hypot(p[0] - cx, p[1] - cy) < dist - 8
+                ]
+                if closer:
+                    tx, ty = random.choice(closer)
+                    spawn_ripple_cb(int(self.x), int(self.y))
+                    self.start_hop(tx, ty)
+                    self.cursor_cooldown = 40
+                    return
+
+        self.idle_timer -= 1
+        if self.idle_timer <= 0 and valid_spots:
+            if random.random() < self.sleep_chance:
+                self.sleeping = True
+                self.sleep_timer = random.randint(200, 480)
+                return
+
+            candidates = [
+                p for p in valid_spots
+                if 16 <= abs(p[0] - self.x) + abs(p[1] - self.y) <= 75
+            ]
+            tx, ty = random.choice(candidates or valid_spots)
+            spawn_ripple_cb(int(self.x), int(self.y))
+            self.start_hop(tx, ty)
+
+    def current_sprite_and_pos(self) -> tuple[Image.Image, int, int]:
+        if self.interaction == "pressed" or self.sleeping:
+            spr = self.squish_frame
+            arc = 0.0
+        elif self.interaction == "dragged":
+            spr = self.drag_frame
+            arc = -5.0
+        elif self.hopping:
+            spr = self.breath_frames[0]
+            arc = -self.hop_arc * 4.0 * self.hop_t * (1.0 - self.hop_t)
+        else:
+            t = (math.sin(self.breath_phase) + 1.0) * 0.5
+            idx = min(len(self.breath_frames) - 1, int(t * len(self.breath_frames)))
+            spr = self.breath_frames[idx]
+            arc = 0.0
+        base_bottom = self.y + 10 + arc
+        return spr, int(self.x - self.frame_w / 2), int(base_bottom - self.frame_h)
+
+
+class PebblesApp:
+    def __init__(self):
+        self.root = tk.Tk()
+        self.root.title("Pebbles")
+        self.root.overrideredirect(True)
+        self.root.wm_attributes("-topmost", True)
+        self.root.wm_attributes("-transparentcolor", TRANSPARENT_KEY)
+        self.root.configure(bg=TRANSPARENT_KEY)
+
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        self.root.geometry(f"{WIN_W}x{WIN_H}+{sw - WIN_W - 40}+{sh - WIN_H - 80}")
+
+        # Load pond assets
+        self.water_raw = Image.open(os.path.join(POND_DIR, "water.png")).convert("RGBA")
+        self.water_max_luma = get_max_luma(self.water_raw)
+        self.water_alpha = self.water_raw.split()[3]
+        self.water_px = self.water_raw.load()
+
+        ripples_sheet = Image.open(os.path.join(POND_DIR, "ripples.png")).convert("RGBA")
+        self.ripple_raw_frames = extract_effect_frames(ripples_sheet)
+        self.ripple_max_luma = max(get_max_luma(fr) for fr in self.ripple_raw_frames)
+
+        splash_sheet = Image.open(os.path.join(POND_DIR, "splash.png")).convert("RGBA")
+        self.splash_raw_frames = extract_effect_frames(splash_sheet)
+        self.splash_max_luma = max(get_max_luma(fr) for fr in self.splash_raw_frames)
+
+        # Shadows for frogs
+        self.shadow_normal = make_shadow_sprite(16, 6, 72)
+        self.shadow_air = make_shadow_sprite(12, 4, 46)
+
+        # Load frog assets
+        self.bodies = load_folder_images(os.path.join(FROG_DIR, "Body"))
+        self.body_max_luma = get_max_luma(self.bodies[0]) if self.bodies else 255
+        self.stencils = load_folder_images(os.path.join(FROG_DIR, "Color"))
+        self.eyes = load_folder_images(os.path.join(FROG_DIR, "Eyes"))
+        self.mouths = load_folder_images(os.path.join(FROG_DIR, "Mouth"))
+        self.mutations = load_folder_images(os.path.join(FROG_DIR, "Mutation"))
+
+        # Precompute interior water coordinates (margin keeps ripples/splashes off the edges)
+        self.water_spots = []
+        self.frog_spots = []
+        for y in range(20, H - 20, 4):
+            for x in range(20, W - 20, 4):
+                if (
+                    self.water_px[x, y][3] > 200
+                    and self.water_px[x - 14, y][3] > 200
+                    and self.water_px[x + 14, y][3] > 200
+                    and self.water_px[x, y - 10][3] > 200
+                    and self.water_px[x, y + 10][3] > 200
+                ):
+                    self.water_spots.append((x, y))
+                    self.frog_spots.append((x, y))
+
+        # Fixed star reflection positions inside the pond
+        self.stars: list[tuple[int, int, float, float]] = []
+        if self.water_spots:
+            chosen = random.sample(self.water_spots, min(14, len(self.water_spots)))
+            for sx, sy in chosen:
+                self.stars.append((sx, sy, random.uniform(0, math.tau), random.uniform(0.05, 0.12)))
+
+        self.fireflies = [
+            Firefly(*random.choice(self.water_spots))
+            for _ in range(4)
+        ] if self.water_spots else []
+
+        self.glints: list[SunGlint] = []
+        self.shooting_star: ShootingStar | None = None
+        self.tick_count = 0
+
+        self.raining = False
+        self.override_hour: float | None = None  # None = real system time
+        self.last_time_bucket = -1
+        self.apply_time_of_day_colors()
+
+        self.ripples: list[EffectAnim] = []
+        self.splashes: list[EffectAnim] = []
+        self.frogs: list[Frog] = []
+        for _ in range(5):
+            self.add_random_frog()
+
+        self.label = tk.Label(self.root, bg=TRANSPARENT_KEY, bd=0, highlightthickness=0)
+        self.label.pack()
+
+        self._drag_start = None
+        self._moved = False
+        self._active_frog: Frog | None = None
+        self._frog_press_pos = (0, 0)
+        self.cursor_pos: tuple[float, float] | None = None
+        self.label.bind("<Motion>", self.on_mouse_move)
+        self.label.bind("<Leave>", self.on_mouse_leave)
+        self.label.bind("<ButtonPress-1>", self.on_lmb_down)
+        self.label.bind("<B1-Motion>", self.on_lmb_drag)
+        self.label.bind("<ButtonRelease-1>", self.on_lmb_up)
+        self.label.bind("<Button-3>", self.on_rmb)
+
+        self.menu = tk.Menu(self.root, tearoff=0)
+        self.menu.add_command(label="+ Add Random Frog", command=self.add_random_frog)
+        self.menu.add_command(label="Reroll All Frogs", command=self.reroll_frogs)
+        self.menu.add_command(label="Toggle Rain", command=self.toggle_rain)
+
+        time_menu = tk.Menu(self.menu, tearoff=0)
+        time_menu.add_command(label="Auto (Real Time)", command=lambda: self.set_override_hour(None))
+        time_menu.add_command(label="Dawn (06:00)", command=lambda: self.set_override_hour(6.0))
+        time_menu.add_command(label="Day (13:00)", command=lambda: self.set_override_hour(13.0))
+        time_menu.add_command(label="Sunset (18:30)", command=lambda: self.set_override_hour(18.5))
+        time_menu.add_command(label="Night (23:00)", command=lambda: self.set_override_hour(23.0))
+        self.menu.add_cascade(label="Time of Day", menu=time_menu)
+
+        self.menu.add_separator()
+        self.menu.add_command(label="Quit", command=self.root.destroy)
+
+        self.photo = None
+        self.loop()
+
+    def current_hour(self) -> float:
+        if self.override_hour is not None:
+            return self.override_hour
+        now = datetime.now()
+        return now.hour + now.minute / 60.0
+
+    def set_override_hour(self, hour: float | None):
+        self.override_hour = hour
+        self.last_time_bucket = -1
+        self.apply_time_of_day_colors()
+
+    def apply_time_of_day_colors(self):
+        hour_float = self.current_hour()
+        bucket = int(hour_float * 60)
+        if bucket == self.last_time_bucket:
+            return
+        self.last_time_bucket = bucket
+        water_col, ripple_col, splash_col = get_pond_colors_for_hour(hour_float)
+        self.water_img = tint_grayscale(self.water_raw, water_col, self.water_max_luma)
+        self.ripple_frames = [tint_grayscale(fr, ripple_col, self.ripple_max_luma) for fr in self.ripple_raw_frames]
+        self.splash_frames = [tint_grayscale(fr, splash_col, self.splash_max_luma) for fr in self.splash_raw_frames]
+
+    def toggle_rain(self):
+        self.raining = not self.raining
+
+    def make_random_frog_layers(self) -> tuple[Image.Image, Image.Image]:
+        body = random.choice(self.bodies)
+        stencil = random.choice(self.stencils)
+        eyes = random.choice(self.eyes)
+        mouth = random.choice(self.mouths)
+        mutation = random.choice(self.mutations) if (self.mutations and random.random() < 0.45) else None
+        palette = generate_harmonious_palette()
+        return composite_frog_layers(body, self.body_max_luma, stencil, eyes, mouth, mutation, palette)
+
+    def add_random_frog(self):
+        if not self.frog_spots:
+            return
+        x, y = random.choice(self.frog_spots)
+        body_layer, face_layer = self.make_random_frog_layers()
+        self.frogs.append(Frog(body_layer, face_layer, float(x), float(y)))
+        self.spawn_ripple(x, y)
+
+    def reroll_frogs(self):
+        count = max(1, len(self.frogs))
+        self.frogs.clear()
+        for _ in range(count):
+            self.add_random_frog()
+
+    def spawn_ripple(self, x: int, y: int):
+        self.ripples.append(EffectAnim(x, y, speed=random.randint(4, 7)))
+
+    def spawn_splash(self, x: int, y: int):
+        self.splashes.append(EffectAnim(x, y, speed=random.randint(3, 5)))
+
+    def find_frog_at(self, px: float, py: float) -> Frog | None:
+        for frog in sorted(self.frogs, key=lambda f: f.y, reverse=True):
+            if frog.hit_test(px, py):
+                return frog
+        return None
+
+    def nearest_water_spot(self, px: float, py: float) -> tuple[int, int]:
+        if not self.frog_spots:
+            return int(px), int(py)
+        return min(self.frog_spots, key=lambda p: (p[0] - px) ** 2 + (p[1] - py) ** 2)
+
+    def on_mouse_move(self, ev):
+        self.cursor_pos = (ev.x / SCALE, ev.y / SCALE)
+
+    def on_mouse_leave(self, _ev):
+        self.cursor_pos = None
+
+    def on_lmb_down(self, ev):
+        px = ev.x / SCALE
+        py = ev.y / SCALE
+        frog = self.find_frog_at(px, py)
+        if frog is not None:
+            self._active_frog = frog
+            self._frog_press_pos = (ev.x, ev.y)
+            frog.hopping = False
+            frog.wake_up()
+            frog.interaction = "pressed"
+            self._drag_start = None
+            return
+
+        self._active_frog = None
+        self._drag_start = (ev.x_root, ev.y_root, self.root.winfo_x(), self.root.winfo_y())
+        self._moved = False
+
+    def on_lmb_drag(self, ev):
+        if self._active_frog is not None:
+            dx = ev.x - self._frog_press_pos[0]
+            dy = ev.y - self._frog_press_pos[1]
+            if self._active_frog.interaction == "pressed" and (abs(dx) > 4 or abs(dy) > 4):
+                self._active_frog.interaction = "dragged"
+            if self._active_frog.interaction == "dragged":
+                self._active_frog.x = max(16.0, min(float(W - 16), ev.x / SCALE))
+                self._active_frog.y = max(20.0, min(float(H - 12), ev.y / SCALE + 6.0))
+            return
+
+        if not self._drag_start:
+            return
+        sx, sy, wx, wy = self._drag_start
+        dx, dy = ev.x_root - sx, ev.y_root - sy
+        if abs(dx) > 3 or abs(dy) > 3:
+            self._moved = True
+        self.root.geometry(f"+{wx + dx}+{wy + dy}")
+
+    def on_lmb_up(self, ev):
+        if self._active_frog is not None:
+            frog = self._active_frog
+            was_dragged = (frog.interaction == "dragged")
+            frog.interaction = "none"
+            frog.idle_timer = random.randint(90, 240)
+            if was_dragged:
+                nx, ny = self.nearest_water_spot(frog.x, frog.y)
+                frog.x, frog.y = float(nx), float(ny)
+            self.spawn_ripple(int(frog.x), int(frog.y))
+            self._active_frog = None
+            return
+
+        if not self._moved:
+            px = ev.x // SCALE
+            py = ev.y // SCALE
+            self.spawn_ripple(px, py)
+        self._drag_start = None
+
+    def on_rmb(self, ev):
+        self.menu.tk_popup(ev.x_root, ev.y_root)
+
+    def _is_water_pixel(self, x: int, y: int) -> bool:
+        return 0 <= x < W and 0 <= y < H and self.water_px[x, y][3] > 200
+
+    def draw_water_atmosphere(self, canvas: Image.Image, hour: float):
+        """Draw time-of-day reflections clipped to the pond water surface."""
+        overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        is_dawn = 4.8 <= hour <= 7.8
+        is_sunset = 17.0 <= hour <= 20.2
+        is_night = hour >= 20.2 or hour < 4.8
+        is_day = 7.8 < hour < 17.0
+
+        # 1. Dawn / Sunset shimmering sun reflection on water
+        if is_dawn or is_sunset:
+            if is_dawn:
+                sun_x, sun_y = 220, 92
+                core_col = (255, 224, 198, 125)
+                glow_col = (255, 186, 178, 70)
+            else:
+                sun_x, sun_y = 115, 96
+                core_col = (255, 214, 152, 130)
+                glow_col = (255, 154, 126, 75)
+
+            # Soft glowing disc reflection + shimmering horizontal water bars
+            for dy in range(-14, 24, 2):
+                y = sun_y + dy
+                wobble = int(math.sin(self.tick_count * 0.12 + dy * 0.45) * 2.5)
+                if dy < 6:
+                    # Upper reflected sun disc
+                    half_w = max(2, int(math.sqrt(max(0, 14 * 14 - dy * dy)) * 1.15))
+                    col = core_col if abs(dy) < 8 else glow_col
+                else:
+                    # Shimmering reflection path below
+                    half_w = max(2, int((26 - dy) * 0.65))
+                    col = glow_col
+                x0 = sun_x - half_w + wobble
+                x1 = sun_x + half_w + wobble
+                draw.line((x0, y, x1, y), fill=col)
+
+        # 2. Daytime soft sun glints
+        if is_day and not self.raining:
+            for g in self.glints:
+                a = g.alpha()
+                if a > 10:
+                    draw.rectangle((g.x, g.y, g.x + 1, g.y), fill=(245, 255, 255, a))
+
+        # 3. Night star reflections + rare shooting star reflection
+        if is_night:
+            for sx, sy, phase, speed in self.stars:
+                tw = (math.sin(self.tick_count * speed + phase) + 1.0) * 0.5
+                a = int(55 + 145 * tw)
+                draw.point((sx, sy), fill=(224, 238, 255, a))
+                if tw > 0.88:
+                    draw.point((sx - 1, sy), fill=(190, 215, 255, a // 3))
+                    draw.point((sx + 1, sy), fill=(190, 215, 255, a // 3))
+
+            if self.shooting_star is not None:
+                st = self.shooting_star
+                fade = 1.0 - (st.age / st.max_age)
+                for step in range(5):
+                    px = int(st.x - st.vx * step * 0.65)
+                    py = int(st.y - st.vy * step * 0.65)
+                    if self._is_water_pixel(px, py):
+                        a = int(220 * fade * (1.0 - step / 5.0))
+                        draw.point((px, py), fill=(245, 250, 255, a))
+
+        # Clip overlay strictly to pond water alpha mask
+        overlay_clipped = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        overlay_clipped.paste(overlay, (0, 0), self.water_alpha)
+        canvas.alpha_composite(overlay_clipped)
+
+    def render_frame(self):
+        hour = self.current_hour()
+        canvas = Image.new("RGBA", (W, H), (255, 0, 255, 255))
+        canvas.alpha_composite(self.water_img)
+
+        # Time-of-day reflections on water
+        self.draw_water_atmosphere(canvas, hour)
+
+        # Draw ripples
+        for rip in self.ripples:
+            fr = self.ripple_frames[rip.frame]
+            rw, rh = fr.size
+            canvas.alpha_composite(fr, (rip.x - rw // 2, rip.y - rh // 2))
+
+        # Draw rain splashes
+        for sp in self.splashes:
+            fr = self.splash_frames[sp.frame]
+            sw, sh = fr.size
+            canvas.alpha_composite(fr, (sp.x - sw // 2, sp.y - sh // 2))
+
+        # Draw frogs sorted by Y (with water shadows underneath)
+        for frog in sorted(self.frogs, key=lambda f: (1 if f.interaction == "dragged" else 0, f.y)):
+            in_air = frog.hopping or frog.interaction == "dragged"
+            sh = self.shadow_air if in_air else self.shadow_normal
+            canvas.alpha_composite(sh, (int(frog.x - sh.size[0] / 2), int(frog.y + 4)))
+
+            fspr, fx, fy = frog.current_sprite_and_pos()
+            canvas.alpha_composite(fspr, (fx, fy))
+
+        # Night fireflies floating above the pond
+        if hour >= 20.2 or hour < 4.8:
+            ff_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            fdraw = ImageDraw.Draw(ff_layer)
+            for ff in self.fireflies:
+                glow = (math.sin(ff.phase) + 1.0) * 0.5
+                ix, iy = int(ff.x), int(ff.y)
+                a_outer = int(45 + 75 * glow)
+                a_core = int(130 + 125 * glow)
+                fdraw.rectangle((ix - 1, iy - 1, ix + 1, iy + 1), fill=(225, 255, 130, a_outer))
+                fdraw.point((ix, iy), fill=(255, 255, 210, a_core))
+            canvas.alpha_composite(ff_layer)
+
+        scaled = canvas.resize((WIN_W, WIN_H), Image.Resampling.NEAREST).convert("RGB")
+        self.photo = ImageTk.PhotoImage(scaled)
+        self.label.configure(image=self.photo)
+
+    def loop(self):
+        self.tick_count += 1
+        self.apply_time_of_day_colors()
+        hour = self.current_hour()
+
+        if self.water_spots:
+            if self.raining:
+                if random.random() < 0.55:
+                    rx, ry = random.choice(self.water_spots)
+                    self.spawn_splash(rx, ry)
+            else:
+                if random.random() < 0.14:
+                    rx, ry = random.choice(self.water_spots)
+                    self.spawn_ripple(rx, ry)
+
+            # Daytime sun glints
+            if 7.8 < hour < 17.0 and not self.raining and random.random() < 0.18:
+                gx, gy = random.choice(self.water_spots)
+                self.glints.append(SunGlint(gx, gy))
+
+            # Very rare night shooting star reflection
+            if (hour >= 20.2 or hour < 4.8) and self.shooting_star is None and random.random() < 0.002:
+                sx, sy = random.choice(self.water_spots)
+                self.shooting_star = ShootingStar(float(sx), float(sy))
+
+        self.glints = [g for g in self.glints if g.update()]
+        if self.shooting_star is not None and not self.shooting_star.update():
+            self.shooting_star = None
+
+        if hour >= 20.2 or hour < 4.8:
+            for ff in self.fireflies:
+                ff.update()
+
+        n_rip = len(self.ripple_frames)
+        self.ripples = [r for r in self.ripples if r.update(n_rip)]
+
+        n_sp = len(self.splash_frames)
+        self.splashes = [s for s in self.splashes if s.update(n_sp)]
+
+        for frog in self.frogs:
+            frog.update(self.frog_spots, self.spawn_ripple, self.cursor_pos)
+
+        self.render_frame()
+        self.root.after(45, self.loop)
+
+    def run(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    PebblesApp().run()
