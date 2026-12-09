@@ -1,2 +1,2 @@
 @echo off
-start "" pythonw "%~dp0pebbles.py"
+start "" pythonw "%~dp0src\pebbles.py"

@@ -13,13 +13,26 @@ Pebbles lives quietly in the corner of your desktop: frogs breathe, sleep, hop a
 - **Time-of-day atmosphere** — pond colors smoothly follow your system clock, with daytime sun glints, dawn/sunset sun reflections, night star reflections, rare shooting stars, and fireflies.
 - **Rain mode** — toggleable rain splashes (`Right-click → Toggle Rain`).
 
+## Project structure
+
+```text
+Pebbles/
+├── art/              # Aseprite source files (frog.aseprite, pond.aseprite)
+├── assets/           # Exported modular PNG sprites (frog/, pond/)
+├── src/
+│   └── pebbles.py    # Main desktop widget
+├── run_pebbles.bat   # Double-click launcher for Windows (no console)
+├── requirements.txt
+└── LICENSE
+```
+
 ## Running from source
 
 Requires Python 3.10+ and Pillow:
 
 ```bash
 pip install -r requirements.txt
-python pebbles.py
+python src/pebbles.py
 ```
 
 On Windows you can also double-click `run_pebbles.bat` to launch without a console window.
@@ -36,7 +49,7 @@ On Windows you can also double-click `run_pebbles.bat` to launch without a conso
 
 ```bash
 pip install pyinstaller
-python -m PyInstaller --noconfirm --onefile --windowed --name Pebbles --add-data "export;export" pebbles.py
+python -m PyInstaller --noconfirm --onefile --windowed --name Pebbles --add-data "assets;assets" src/pebbles.py
 ```
 
 ## License

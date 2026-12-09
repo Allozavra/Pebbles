@@ -12,10 +12,13 @@ import sys
 import tkinter as tk
 from PIL import Image, ImageDraw, ImageTk
 
-BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-EXPORT_DIR = os.path.join(BASE_DIR, "export")
-FROG_DIR = os.path.join(EXPORT_DIR, "frog")
-POND_DIR = os.path.join(EXPORT_DIR, "pond")
+if hasattr(sys, "_MEIPASS"):
+    BASE_DIR = sys._MEIPASS
+else:
+    BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ASSETS_DIR = os.path.join(BASE_DIR, "assets")
+FROG_DIR = os.path.join(ASSETS_DIR, "frog")
+POND_DIR = os.path.join(ASSETS_DIR, "pond")
 
 SCALE = 2
 W, H = 320, 200
