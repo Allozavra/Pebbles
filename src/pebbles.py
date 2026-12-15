@@ -3,6 +3,7 @@ Pebbles — lightweight desktop frog pond widget (Python + Tkinter + Pillow).
 """
 
 import colorsys
+import ctypes
 from datetime import datetime
 import glob
 import math
@@ -20,9 +21,9 @@ ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 FROG_DIR = os.path.join(ASSETS_DIR, "frog")
 POND_DIR = os.path.join(ASSETS_DIR, "pond")
 
-SCALE = 2
+SCALE = 1.5
 W, H = 320, 200
-WIN_W, WIN_H = W * SCALE, H * SCALE
+WIN_W, WIN_H = int(W * SCALE), int(H * SCALE)
 TRANSPARENT_KEY = "#ff00ff"  # Magenta key color for Windows window transparency
 
 # 24-hour pond color keyframes: (hour, water_rgb, ripple_rgb, splash_rgb)
@@ -42,48 +43,86 @@ def _hsv_rgb(h: float, s: float, v: float) -> tuple[int, int, int]:
     return int(r * 255), int(g * 255), int(b * 255)
 
 
+def _shade_hue_shifted(rgb: tuple[int, int, int], shade_factor: float) -> tuple[int, int, int]:
+    """Pixel-art hue-shifted shading: shifts shadow hue slightly toward cool indigo (0.72)
+    and boosts saturation so warm colors stay rich instead of turning muddy brown/grey."""
+    if shade_factor >= 0.98:
+        return rgb
+    darkness = max(0.0, 1.0 - shade_factor)
+    h, s, v = colorsys.rgb_to_hsv(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
+
+    # Shortest angular direction toward deep indigo (0.72)
+    target_h = 0.72
+    diff = (target_h - h + 0.5) % 1.0 - 0.5
+    h_new = (h + diff * darkness * 0.22) % 1.0
+    s_new = min(0.95, s + darkness * 0.16)
+    v_new = max(0.08, v * (0.28 + 0.72 * shade_factor))
+    return _hsv_rgb(h_new, s_new, v_new)
+
+
 def generate_harmonious_palette() -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]:
     """Generate a harmonious 3-color frog palette (Monochrome/Dyad/Triad)
-    across wide tonal moods (dark, light/pastel, muted/earthy, vivid) while keeping
-    saturation and brightness cohesive on the same frog."""
-    base_h = random.random()
-    mood = random.choice(("dark", "light", "muted", "vivid"))
-    scheme = random.choice(("monochrome", "dyad", "triad"))
+    with balanced warm/cool hues and clean tonal moods."""
+    # Balance warm (coral/red/orange/peach/gold/warm-yellow) vs full wheel
+    if random.random() < 0.45:
+        base_h = random.uniform(-0.07, 0.17) % 1.0
+    else:
+        base_h = random.random()
 
-    if mood == "dark":
-        base_s = random.uniform(0.28, 0.62)
-        base_v = random.uniform(0.34, 0.56)
-        s2_mul, v2_off = 0.85, +0.16
-        s3_mul, v3_off = 1.05, +0.22
-    elif mood == "light":
-        base_s = random.uniform(0.12, 0.34)
+    mood = random.choices(
+        ("vivid", "clean", "light", "muted", "dark"),
+        weights=(30, 28, 18, 12, 12),
+    )[0]
+    scheme = random.choices(
+        ("analogous", "monochrome", "soft_contrast", "triad"),
+        weights=(40, 28, 22, 10),
+    )[0]
+
+    if mood == "vivid":
+        base_s = random.uniform(0.55, 0.80)
+        base_v = random.uniform(0.82, 0.98)
+        s2_mul, v2_off = 0.72, +0.08
+        s3_mul, v3_off = 1.05, +0.02
+    elif mood == "clean":
+        base_s = random.uniform(0.40, 0.65)
         base_v = random.uniform(0.84, 0.98)
-        s2_mul, v2_off = 1.25, -0.09
-        s3_mul, v3_off = 1.35, -0.14
+        s2_mul, v2_off = 0.75, +0.08
+        s3_mul, v3_off = 1.12, -0.06
+    elif mood == "light":
+        base_s = random.uniform(0.18, 0.38)
+        base_v = random.uniform(0.88, 0.99)
+        s2_mul, v2_off = 1.20, -0.08
+        s3_mul, v3_off = 1.35, -0.12
     elif mood == "muted":
-        base_s = random.uniform(0.08, 0.28)
-        base_v = random.uniform(0.52, 0.78)
-        s2_mul, v2_off = 0.90, +0.12
+        base_s = random.uniform(0.14, 0.34)
+        base_v = random.uniform(0.58, 0.80)
+        s2_mul, v2_off = 0.85, +0.12
         s3_mul, v3_off = 1.15, -0.10
-    else:  # vivid
-        base_s = random.uniform(0.48, 0.78)
-        base_v = random.uniform(0.74, 0.94)
-        s2_mul, v2_off = 0.82, +0.08
-        s3_mul, v3_off = 1.05, +0.04
+    else:  # dark
+        base_s = random.uniform(0.35, 0.65)
+        base_v = random.uniform(0.38, 0.58)
+        s2_mul, v2_off = 0.82, +0.18
+        s3_mul, v3_off = 1.08, +0.22
 
+    direction = random.choice((-1.0, 1.0))
     if scheme == "monochrome":
         h2 = base_h + random.uniform(-0.025, 0.025)
-        h3 = base_h + random.uniform(-0.035, 0.035)
-    elif scheme == "dyad":
-        h2 = base_h + 0.5
-        h3 = base_h + random.uniform(0.04, 0.08)
+        h3 = base_h + random.uniform(-0.04, 0.04)
+    elif scheme == "analogous":
+        # Neighboring hues (+25..55 deg): cohesive & natural, never clashing red+green
+        h2 = base_h + direction * random.uniform(0.07, 0.14)
+        h3 = base_h - direction * random.uniform(0.08, 0.16)
+    elif scheme == "soft_contrast":
+        # Main & secondary are analogous; only the 3rd accent / mutation pops!
+        h2 = base_h + direction * random.uniform(0.05, 0.11)
+        h3 = base_h + 0.5 + direction * random.uniform(-0.08, 0.08)
     else:  # triad
         h2 = base_h + 1.0 / 3.0
         h3 = base_h + 2.0 / 3.0
 
     c1 = _hsv_rgb(base_h, base_s, base_v)
-    c2 = _hsv_rgb(h2, min(0.88, base_s * s2_mul), max(0.25, min(0.98, base_v + v2_off)))
-    c3 = _hsv_rgb(h3, min(0.90, base_s * s3_mul), max(0.25, min(0.98, base_v + v3_off)))
+    c2 = _hsv_rgb(h2, min(0.90, base_s * s2_mul), max(0.28, min(0.99, base_v + v2_off)))
+    c3 = _hsv_rgb(h3, min(0.92, base_s * s3_mul), max(0.28, min(0.99, base_v + v3_off)))
     return c1, c2, c3
 
 
@@ -150,6 +189,7 @@ def composite_frog_layers(
     body_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     fpx = body_layer.load()
 
+    shade_cache: dict[tuple[tuple[int, int, int], int], tuple[int, int, int]] = {}
     for y in range(h):
         for x in range(w):
             br, _, _, ba = bpx[x, y]
@@ -167,8 +207,13 @@ def composite_frog_layers(
                     col = c_prim
             else:
                 col = c_prim
-            f = min(1.0, br / body_max_luma)
-            fpx[x, y] = (int(col[0] * f), int(col[1] * f), int(col[2] * f), ba)
+            key = (col, br)
+            shaded = shade_cache.get(key)
+            if shaded is None:
+                f = min(1.0, br / body_max_luma)
+                shaded = _shade_hue_shifted(col, f)
+                shade_cache[key] = shaded
+            fpx[x, y] = (shaded[0], shaded[1], shaded[2], ba)
 
     if mutation_img is not None:
         mut_colored = tint_grayscale(mutation_img, c_acc)
@@ -201,6 +246,57 @@ def extract_effect_frames(sheet: Image.Image) -> list[Image.Image]:
     if x1 <= x0 or y1 <= y0:
         return [Image.new("RGBA", (1, 1), (0, 0, 0, 0))]
     return [fr.crop((x0, y0, x1, y1)) for fr in raw_frames]
+
+
+def slice_squash_stretch(img: Image.Image, dw: int, dh: int) -> Image.Image:
+    """Squash/stretch a pixel-art sprite by removing/duplicating center rows & columns
+    (9-slice style) so the 1px outer outline never disappears or doubles."""
+    bb = img.getbbox()
+    if not bb:
+        return img.copy()
+    x0, y0, x1, y1 = bb
+    mid_x = (x0 + x1) // 2
+    mid_y = (y0 + y1) // 2
+
+    # 1. Horizontal adjustment around mid_x
+    w, h = img.size
+    if dw > 0:
+        out_x = Image.new("RGBA", (w + dw, h), (0, 0, 0, 0))
+        out_x.paste(img.crop((0, 0, mid_x, h)), (0, 0))
+        col = img.crop((mid_x, 0, mid_x + 1, h))
+        for i in range(dw):
+            out_x.paste(col, (mid_x + i, 0))
+        out_x.paste(img.crop((mid_x, 0, w, h)), (mid_x + dw, 0))
+    elif dw < 0:
+        cut = min(-dw, max(0, (x1 - x0) - 4))
+        left_end = mid_x - cut // 2
+        right_start = left_end + cut
+        out_x = Image.new("RGBA", (w - cut, h), (0, 0, 0, 0))
+        out_x.paste(img.crop((0, 0, left_end, h)), (0, 0))
+        out_x.paste(img.crop((right_start, 0, w, h)), (left_end, 0))
+    else:
+        out_x = img.copy()
+
+    # 2. Vertical adjustment around mid_y
+    w2, h2 = out_x.size
+    if dh > 0:
+        out_y = Image.new("RGBA", (w2, h2 + dh), (0, 0, 0, 0))
+        out_y.paste(out_x.crop((0, 0, w2, mid_y)), (0, 0))
+        row = out_x.crop((0, mid_y, w2, mid_y + 1))
+        for i in range(dh):
+            out_y.paste(row, (0, mid_y + i))
+        out_y.paste(out_x.crop((0, mid_y, w2, h2)), (0, mid_y + dh))
+    elif dh < 0:
+        cut = min(-dh, max(0, (y1 - y0) - 4))
+        top_end = mid_y - cut // 2
+        bot_start = top_end + cut
+        out_y = Image.new("RGBA", (w2, h2 - cut), (0, 0, 0, 0))
+        out_y.paste(out_x.crop((0, 0, w2, top_end)), (0, 0))
+        out_y.paste(out_x.crop((0, bot_start, w2, h2)), (0, top_end))
+    else:
+        out_y = out_x
+
+    return out_y
 
 
 def make_shadow_sprite(w: int, h: int, alpha: int) -> Image.Image:
@@ -329,8 +425,8 @@ class Frog:
 
         def build_stage(dw: int, dh: int, face_dy: int) -> Image.Image:
             frame = Image.new("RGBA", (self.frame_w, self.frame_h), (0, 0, 0, 0))
-            nw, nh = max(8, bw + dw), max(8, bh + dh)
-            squashed_body = body_layer.resize((nw, nh), Image.Resampling.NEAREST)
+            squashed_body = slice_squash_stretch(body_layer, dw, dh)
+            nw, nh = squashed_body.size
             bx = (self.frame_w - nw) // 2
             by = self.frame_h - nh
             frame.alpha_composite(squashed_body, (bx, by))
@@ -464,13 +560,14 @@ class PebblesApp:
         self.root = tk.Tk()
         self.root.title("Pebbles")
         self.root.overrideredirect(True)
-        self.root.wm_attributes("-topmost", True)
         self.root.wm_attributes("-transparentcolor", TRANSPARENT_KEY)
         self.root.configure(bg=TRANSPARENT_KEY)
 
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         self.root.geometry(f"{WIN_W}x{WIN_H}+{sw - WIN_W - 40}+{sh - WIN_H - 80}")
+        self.root.bind("<FocusIn>", lambda _e: self.send_to_desktop_bottom())
+        self.root.after(50, self.send_to_desktop_bottom)
 
         # Load pond assets
         self.water_raw = Image.open(os.path.join(POND_DIR, "water.png")).convert("RGBA")
@@ -695,10 +792,26 @@ class PebblesApp:
             return
 
         if not self._moved:
-            px = ev.x // SCALE
-            py = ev.y // SCALE
+            px = int(ev.x / SCALE)
+            py = int(ev.y / SCALE)
             self.spawn_ripple(px, py)
         self._drag_start = None
+        self.send_to_desktop_bottom()
+
+    def send_to_desktop_bottom(self):
+        """Keep the pond behind all normal windows (on the desktop layer)."""
+        try:
+            self.root.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            HWND_BOTTOM = 1
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_NOACTIVATE = 0x0010
+            ctypes.windll.user32.SetWindowPos(
+                hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+            )
+        except Exception:
+            pass
 
     def on_rmb(self, ev):
         self.menu.tk_popup(ev.x_root, ev.y_root)
