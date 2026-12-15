@@ -20,6 +20,7 @@ else:
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 FROG_DIR = os.path.join(ASSETS_DIR, "frog")
 POND_DIR = os.path.join(ASSETS_DIR, "pond")
+PAT_EFFECT_DIR = os.path.join(ASSETS_DIR, "effects", "pat")
 
 SCALE = 1.5
 W, H = 320, 200
@@ -392,7 +393,14 @@ class Frog:
         ("sleepy",  (0.025, 0.040), (160, 360), 0.06,  7.5, "ignore", 0.55),
     ]
 
-    def __init__(self, body_layer: Image.Image, face_layer: Image.Image, x: float, y: float):
+    def __init__(
+        self,
+        body_layer: Image.Image,
+        face_layer: Image.Image,
+        x: float,
+        y: float,
+        emotion_frames: list[Image.Image] | None = None,
+    ):
         self.x = x
         self.y = y
         self.target_x = x
@@ -401,6 +409,12 @@ class Frog:
         self.hopping = False
         self.start_x = x
         self.start_y = y
+
+        # Emotion animation (played above head when patted/clicked)
+        self.emotion_frames = emotion_frames or []
+        self.emotion_active = False
+        self.emotion_frame = 0
+        self.emotion_tick = 0
 
         # Assign random personality
         name, b_rng, i_rng, h_spd, h_arc, c_mode, s_chance = random.choice(self.PERSONALITIES)
@@ -447,6 +461,24 @@ class Frog:
         self.sleeping = False
         self.sleep_timer = 0
         self.idle_timer = random.randint(*self.idle_range)
+
+    def trigger_emotion(self):
+        if not self.emotion_frames:
+            return
+        self.emotion_active = True
+        self.emotion_frame = 0
+        self.emotion_tick = 0
+
+    def update_emotion(self):
+        if not self.emotion_active:
+            return
+        self.emotion_tick += 1
+        if self.emotion_tick >= 4:
+            self.emotion_tick = 0
+            self.emotion_frame += 1
+            if self.emotion_frame >= len(self.emotion_frames):
+                self.emotion_active = False
+                self.emotion_frame = 0
 
     def start_hop(self, tx: float, ty: float):
         self.sleeping = False
@@ -595,6 +627,14 @@ class PebblesApp:
         self.mouths = load_folder_images(os.path.join(FROG_DIR, "Mouth"))
         self.mutations = load_folder_images(os.path.join(FROG_DIR, "Mutation"))
 
+        # Load Pat emotion 4-frame 16x16 spritesheets
+        self.pat_emotions: list[list[Image.Image]] = []
+        if os.path.isdir(PAT_EFFECT_DIR):
+            for sheet in load_folder_images(PAT_EFFECT_DIR):
+                nf = max(1, sheet.size[0] // 16)
+                frames = [sheet.crop((i * 16, 0, (i + 1) * 16, 16)) for i in range(nf)]
+                self.pat_emotions.append(frames)
+
         # Precompute interior water coordinates (margin keeps ripples/splashes off the edges)
         self.water_spots = []
         self.frog_spots = []
@@ -696,21 +736,33 @@ class PebblesApp:
     def toggle_rain(self):
         self.raining = not self.raining
 
-    def make_random_frog_layers(self) -> tuple[Image.Image, Image.Image]:
+    def make_random_frog_layers(self):
         body = random.choice(self.bodies)
         stencil = random.choice(self.stencils)
         eyes = random.choice(self.eyes)
         mouth = random.choice(self.mouths)
         mutation = random.choice(self.mutations) if (self.mutations and random.random() < 0.45) else None
         palette = generate_harmonious_palette()
-        return composite_frog_layers(body, self.body_max_luma, stencil, eyes, mouth, mutation, palette)
+        body_layer, face_layer = composite_frog_layers(
+            body, self.body_max_luma, stencil, eyes, mouth, mutation, palette
+        )
+
+        # Pick a random emotion and tint it with this frog's color pattern (accent color)
+        emotion_frames = []
+        if self.pat_emotions:
+            raw_frames = random.choice(self.pat_emotions)
+            max_l = max((get_max_luma(fr) for fr in raw_frames), default=255)
+            emotion_col = palette[2]  # Frog's harmonious accent color
+            emotion_frames = [tint_grayscale(fr, emotion_col, max_l) for fr in raw_frames]
+
+        return body_layer, face_layer, emotion_frames
 
     def add_random_frog(self):
         if not self.frog_spots:
             return
         x, y = random.choice(self.frog_spots)
-        body_layer, face_layer = self.make_random_frog_layers()
-        self.frogs.append(Frog(body_layer, face_layer, float(x), float(y)))
+        body_layer, face_layer, emotion_frames = self.make_random_frog_layers()
+        self.frogs.append(Frog(body_layer, face_layer, float(x), float(y), emotion_frames))
         self.spawn_ripple(x, y)
 
     def reroll_frogs(self):
@@ -751,6 +803,7 @@ class PebblesApp:
             self._frog_press_pos = (ev.x, ev.y)
             frog.hopping = False
             frog.wake_up()
+            frog.trigger_emotion()
             frog.interaction = "pressed"
             self._drag_start = None
             return
@@ -917,6 +970,13 @@ class PebblesApp:
             fspr, fx, fy = frog.current_sprite_and_pos()
             canvas.alpha_composite(fspr, (fx, fy))
 
+            # Draw active pat emotion above the frog's head
+            if frog.emotion_active and frog.emotion_frame < len(frog.emotion_frames):
+                emo = frog.emotion_frames[frog.emotion_frame]
+                ex = int(frog.x - emo.size[0] / 2)
+                ey = int(fy - 4)
+                canvas.alpha_composite(emo, (ex, ey))
+
         # Night fireflies floating above the pond
         if hour >= 20.2 or hour < 4.8:
             ff_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -974,6 +1034,7 @@ class PebblesApp:
         self.splashes = [s for s in self.splashes if s.update(n_sp)]
 
         for frog in self.frogs:
+            frog.update_emotion()
             frog.update(self.frog_spots, self.spawn_ripple, self.cursor_pos)
 
         self.render_frame()
