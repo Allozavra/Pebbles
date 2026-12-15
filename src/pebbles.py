@@ -411,30 +411,92 @@ class ShootingStar:
         return self.age < self.max_age
 
 
-class CloudShadow:
-    """Soft drifting cloud shadow clipped to the pond surface."""
-    def __init__(self, start_x: float | None = None):
-        self.x = start_x if start_x is not None else -95.0
-        self.y = random.uniform(55.0, 155.0)
-        self.vx = random.uniform(0.22, 0.42)
-        self.vy = random.uniform(-0.04, 0.06)
-        self.rx = random.randint(36, 56)
-        self.ry = random.randint(16, 26)
-        self.puff_dx = random.randint(-20, 20)
-        self.puff_dy = random.randint(-8, 8)
-        self.alpha = random.randint(34, 48)
+def make_pixel_cloud_sprite(
+    width: int,
+    height: int,
+    rgba: tuple[int, int, int, int],
+) -> Image.Image:
+    """Generate an organic, sculpted pixel-art cloud silhouette (multi-puff cluster,
+    not a plain oval) by compositing varied puffs and trailing wisps on a chunky pixel grid."""
+    # Draw at half resolution then upscale 2x NEAREST for authentic lumpy pixel-art edges
+    lw, lh = max(16, width // 2), max(10, height // 2)
+    mask = Image.new("L", (lw, lh), 0)
+    mdraw = ImageDraw.Draw(mask)
+
+    # Main undulating cloud spine (5-7 overlapping puffs of varied sizes & heights)
+    n_puffs = random.randint(5, 7)
+    for i in range(n_puffs):
+        t = (i + 0.5) / n_puffs
+        cx = int(lw * (0.14 + 0.72 * t) + random.uniform(-2.0, 2.0))
+        arch = math.sin(t * math.pi)
+        cy = int(lh * (0.62 - 0.24 * arch) + random.uniform(-2.0, 2.0))
+        rx = int(lw * random.uniform(0.11, 0.20) * (0.65 + 0.5 * arch))
+        ry = int(lh * random.uniform(0.20, 0.34) * (0.65 + 0.5 * arch))
+        mdraw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=255)
+
+    # Irregular bumpy underside & 1-2 detached tiny wispy puffs
+    for _ in range(3):
+        cx = random.randint(int(lw * 0.2), int(lw * 0.8))
+        cy = random.randint(int(lh * 0.55), int(lh * 0.75))
+        rx = random.randint(max(3, lw // 9), max(4, lw // 6))
+        ry = random.randint(max(2, lh // 6), max(3, lh // 4))
+        mdraw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=255)
+
+    for _ in range(random.randint(1, 2)):
+        side = random.choice((0.08, 0.90))
+        wx = int(lw * side + random.uniform(-2, 2))
+        wy = int(lh * random.uniform(0.42, 0.68))
+        wrx = random.randint(2, 4)
+        wry = random.randint(1, 3)
+        mdraw.ellipse((wx - wrx, wy - wry, wx + wrx, wy + wry), fill=255)
+
+    # Upscale mask with NEAREST for crisp pixel-art cloud contour
+    big_mask = mask.resize((width, height), Image.Resampling.NEAREST)
+    out = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    fill_img = Image.new("RGBA", (width, height), rgba)
+    out.paste(fill_img, (0, 0), big_mask)
+    return out
+
+
+class CloudBlob:
+    """Organic pixel-art cloud (used for pond cloud shadows or drifting rain mist)."""
+    def __init__(self, kind: str = "shadow", start_x: float | None = None):
+        self.kind = kind
+        if kind == "mist":
+            w = random.randint(84, 136)
+            h = random.randint(34, 54)
+            col = (218, 232, 246, random.randint(28, 44))
+            self.vx = random.uniform(0.18, 0.34)
+            self.y = random.uniform(35.0, 145.0)
+        else:
+            w = random.randint(76, 124)
+            h = random.randint(34, 56)
+            col = (16, 28, 54, random.randint(34, 48))
+            self.vx = random.uniform(0.24, 0.44)
+            self.y = random.uniform(50.0, 145.0)
+
+        self.sprite = make_pixel_cloud_sprite(w, h, col)
+        self.w = w
+        self.h = h
+        self.x = start_x if start_x is not None else float(-w - 10)
+        self.vy = random.uniform(-0.03, 0.04)
 
     def update(self) -> bool:
         self.x += self.vx
         self.y += self.vy
-        return self.x - self.rx < W + 40
+        return self.x < W + 24
 
-    def draw(self, draw: ImageDraw.ImageDraw):
-        col = (16, 28, 54, self.alpha)
-        x, y, rx, ry = self.x, self.y, self.rx, self.ry
-        draw.ellipse((x - rx, y - ry, x + rx, y + ry), fill=col)
-        px, py = x + self.puff_dx, y + self.puff_dy
-        draw.ellipse((px - rx * 0.72, py - ry * 0.8, px + rx * 0.72, py + ry * 0.8), fill=col)
+    def composite_onto(self, target: Image.Image):
+        dx = int(self.x)
+        dy = int(self.y - self.h / 2)
+        src_x0 = max(0, -dx)
+        src_y0 = max(0, -dy)
+        src_x1 = min(self.w, target.size[0] - dx)
+        src_y1 = min(self.h, target.size[1] - dy)
+        if src_x1 <= src_x0 or src_y1 <= src_y0:
+            return
+        crop = self.sprite.crop((src_x0, src_y0, src_x1, src_y1))
+        target.alpha_composite(crop, (max(0, dx), max(0, dy)))
 
 
 class Firefly:
@@ -757,12 +819,13 @@ class PebblesApp:
             for _ in range(4)
         ] if self.water_spots else []
 
-        self.cloud_shadows: list[CloudShadow] = [CloudShadow(start_x=random.uniform(40.0, 180.0))]
+        self.cloud_shadows: list[CloudBlob] = [CloudBlob("shadow", start_x=random.uniform(30.0, 160.0))]
+        self.mist_clouds: list[CloudBlob] = []
         self.glints: list[SunGlint] = []
         self.shooting_star: ShootingStar | None = None
         self.tick_count = 0
 
-        self.weather = "cloudy"  # "clear" | "cloudy" | "rain" (no rain by default)
+        self.weather = "cloudy"  # "clear" | "cloudy" | "light_rain" | "heavy_rain" (no rain by default)
         self.override_hour: float | None = None  # None = real system time
         self.last_time_bucket = -1
         self.water_frames: list[Image.Image] = []
@@ -797,7 +860,8 @@ class PebblesApp:
         weather_menu = tk.Menu(self.menu, tearoff=0)
         weather_menu.add_command(label="Clear", command=lambda: self.set_weather("clear"))
         weather_menu.add_command(label="Cloudy (Shadows)", command=lambda: self.set_weather("cloudy"))
-        weather_menu.add_command(label="Rain", command=lambda: self.set_weather("rain"))
+        weather_menu.add_command(label="Light Rain", command=lambda: self.set_weather("light_rain"))
+        weather_menu.add_command(label="Heavy Rain (Mist)", command=lambda: self.set_weather("heavy_rain"))
         self.menu.add_cascade(label="Weather", menu=weather_menu)
 
         time_menu = tk.Menu(self.menu, tearoff=0)
@@ -859,8 +923,13 @@ class PebblesApp:
 
     def set_weather(self, mode: str):
         self.weather = mode
-        if mode == "cloudy" and not self.cloud_shadows:
-            self.cloud_shadows.append(CloudShadow(start_x=20.0))
+        if mode in ("cloudy", "light_rain", "heavy_rain") and not self.cloud_shadows:
+            self.cloud_shadows.append(CloudBlob("shadow", start_x=20.0))
+        if mode == "heavy_rain" and not self.mist_clouds:
+            self.mist_clouds.append(CloudBlob("mist", start_x=30.0))
+            self.mist_clouds.append(CloudBlob("mist", start_x=160.0))
+        elif mode != "heavy_rain":
+            self.mist_clouds.clear()
 
     def make_random_frog_layers(self):
         body = random.choice(self.bodies)
@@ -899,14 +968,14 @@ class PebblesApp:
             self.add_random_frog()
 
     def spawn_ripple(self, x: int, y: int, big: bool = False):
-        self.ripples.append(EffectAnim(x, y, speed=random.randint(4, 6), big=big))
+        self.ripples.append(EffectAnim(x, y, speed=random.randint(2, 3), big=big))
 
     def spawn_frog_ripple(self, x: int, y: int):
-        # Larger ripple centered under the frog's base so it is clearly visible around the body
+        # Larger fast ripple centered under the frog's base so it is clearly visible around the body
         self.spawn_ripple(x, y + 6, big=True)
 
     def spawn_splash(self, x: int, y: int):
-        self.splashes.append(EffectAnim(x, y, speed=random.randint(3, 5)))
+        self.splashes.append(EffectAnim(x, y, speed=random.randint(5, 8)))
 
     def find_frog_at(self, px: float, py: float) -> Frog | None:
         for frog in sorted(self.frogs, key=lambda f: f.y, reverse=True):
@@ -1014,10 +1083,10 @@ class PebblesApp:
         is_night = hour >= 20.2 or hour < 4.8
         is_day = 7.8 < hour < 17.0
 
-        # 0. Passing cloud shadows (clipped to water mask)
-        if self.weather in ("cloudy", "rain"):
+        # 0. Passing sculpted pixel-art cloud shadows (clipped to water mask)
+        if self.weather in ("cloudy", "light_rain", "heavy_rain"):
             for cs in self.cloud_shadows:
-                cs.draw(draw)
+                cs.composite_onto(overlay)
 
         # 1. Dawn / Sunset shimmering sun reflection on water
         if is_dawn or is_sunset:
@@ -1047,7 +1116,7 @@ class PebblesApp:
                 draw.line((x0, y, x1, y), fill=col)
 
         # 2. Daytime soft sun glints
-        if is_day and self.weather != "rain":
+        if is_day and self.weather in ("clear", "cloudy"):
             for g in self.glints:
                 a = g.alpha()
                 if a > 10:
@@ -1121,6 +1190,13 @@ class PebblesApp:
                 ey = int(fy + 4 - emo.size[1] / 2)
                 canvas.alpha_composite(emo, (ex, ey))
 
+        # Translucent drifting mist clouds during heavy rain
+        if self.weather == "heavy_rain" and self.mist_clouds:
+            mist_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            for mc in self.mist_clouds:
+                mc.composite_onto(mist_layer)
+            canvas.alpha_composite(mist_layer)
+
         # Night fireflies floating above the pond
         if hour >= 20.2 or hour < 4.8:
             ff_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -1144,21 +1220,35 @@ class PebblesApp:
         hour = self.current_hour()
 
         if self.water_spots:
-            if self.weather == "rain":
-                if random.random() < 0.55:
-                    rx, ry = random.choice(self.water_spots)
-                    self.spawn_splash(rx, ry)
-            else:
-                if random.random() < 0.14:
+            if self.weather == "light_rain":
+                # Light rain: moderate fast ripples
+                if random.random() < 0.24:
                     rx, ry = random.choice(self.water_spots)
                     self.spawn_ripple(rx, ry)
+            elif self.weather == "heavy_rain":
+                # Heavy rain: dense fast ripples + mist clouds
+                if random.random() < 0.62:
+                    rx, ry = random.choice(self.water_spots)
+                    self.spawn_ripple(rx, ry)
+                if random.random() < 0.28:
+                    rx, ry = random.choice(self.water_spots)
+                    self.spawn_ripple(rx, ry)
+            else:
+                # Clear / Cloudy: NO ambient ripples, only gentle water shimmer from splash.png
+                if random.random() < 0.14:
+                    rx, ry = random.choice(self.water_spots)
+                    self.spawn_splash(rx, ry)
 
-            # Passing cloud shadows when cloudy or raining
-            if self.weather in ("cloudy", "rain") and len(self.cloud_shadows) < 2 and random.random() < 0.008:
-                self.cloud_shadows.append(CloudShadow())
+            # Passing sculpted cloud shadows when cloudy or raining
+            if self.weather in ("cloudy", "light_rain", "heavy_rain") and len(self.cloud_shadows) < 2 and random.random() < 0.010:
+                self.cloud_shadows.append(CloudBlob("shadow"))
+
+            # Drifting translucent mist clouds in heavy rain
+            if self.weather == "heavy_rain" and len(self.mist_clouds) < 3 and random.random() < 0.014:
+                self.mist_clouds.append(CloudBlob("mist"))
 
             # Daytime sun glints
-            if 7.8 < hour < 17.0 and self.weather != "rain" and random.random() < 0.18:
+            if 7.8 < hour < 17.0 and self.weather in ("clear", "cloudy") and random.random() < 0.18:
                 gx, gy = random.choice(self.water_spots)
                 self.glints.append(SunGlint(gx, gy))
 
@@ -1168,6 +1258,7 @@ class PebblesApp:
                 self.shooting_star = ShootingStar(float(sx), float(sy))
 
         self.cloud_shadows = [cs for cs in self.cloud_shadows if cs.update()]
+        self.mist_clouds = [mc for mc in self.mist_clouds if mc.update()]
         self.glints = [g for g in self.glints if g.update()]
         if self.shooting_star is not None and not self.shooting_star.update():
             self.shooting_star = None
