@@ -497,7 +497,7 @@ class Frog:
         if not self.emotion_active:
             return
         self.emotion_tick += 1
-        if self.emotion_tick >= 4:
+        if self.emotion_tick >= 2:
             self.emotion_tick = 0
             self.emotion_frame += 1
             if self.emotion_frame >= len(self.emotion_frames):
@@ -651,13 +651,25 @@ class PebblesApp:
         self.mouths = load_folder_images(os.path.join(FROG_DIR, "Mouth"))
         self.mutations = load_folder_images(os.path.join(FROG_DIR, "Mutation"))
 
-        # Load Pat emotion 4-frame 16x16 spritesheets
+        # Load Pat emotion 4-frame 16x16 spritesheets (cropped to center & scaled 2x)
         self.pat_emotions: list[list[Image.Image]] = []
         if os.path.isdir(PAT_EFFECT_DIR):
             for sheet in load_folder_images(PAT_EFFECT_DIR):
                 nf = max(1, sheet.size[0] // 16)
-                frames = [sheet.crop((i * 16, 0, (i + 1) * 16, 16)) for i in range(nf)]
-                self.pat_emotions.append(frames)
+                raw = [sheet.crop((i * 16, 0, (i + 1) * 16, 16)) for i in range(nf)]
+                x0, y0, x1, y1 = 16, 16, 0, 0
+                for fr in raw:
+                    bb = fr.getbbox()
+                    if bb:
+                        x0, y0 = min(x0, bb[0]), min(y0, bb[1])
+                        x1, y1 = max(x1, bb[2]), max(y1, bb[3])
+                if x1 > x0 and y1 > y0:
+                    cw, ch = (x1 - x0) * 2, (y1 - y0) * 2
+                    frames = [
+                        fr.crop((x0, y0, x1, y1)).resize((cw, ch), Image.Resampling.NEAREST)
+                        for fr in raw
+                    ]
+                    self.pat_emotions.append(frames)
 
         # Precompute interior water coordinates (margin keeps ripples/splashes off the edges)
         self.water_spots = []
@@ -995,11 +1007,11 @@ class PebblesApp:
             fspr, fx, fy = frog.current_sprite_and_pos()
             canvas.alpha_composite(fspr, (fx, fy))
 
-            # Draw active pat emotion above the frog's head
+            # Draw active pat emotion centered above the frog's head
             if frog.emotion_active and frog.emotion_frame < len(frog.emotion_frames):
                 emo = frog.emotion_frames[frog.emotion_frame]
                 ex = int(frog.x - emo.size[0] / 2)
-                ey = int(fy - 4)
+                ey = int(fy + 4 - emo.size[1] / 2)
                 canvas.alpha_composite(emo, (ex, ey))
 
         # Night fireflies floating above the pond
