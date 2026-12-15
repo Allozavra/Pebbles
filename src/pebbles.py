@@ -458,35 +458,87 @@ def make_pixel_cloud_sprite(
     return out
 
 
+BAYER_4X4 = (
+    ( 0,  8,  2, 10),
+    (12,  4, 14,  6),
+    ( 3, 11,  1,  9),
+    (15,  7, 13,  5),
+)
+
+
+def make_dithered_mist_sprite(
+    width: int,
+    height: int,
+    rgb: tuple[int, int, int],
+) -> Image.Image:
+    """Create a long, oldschool 1-bit Bayer-dithered pixel-art mist bank.
+    Every pixel is either 100% opaque (alpha=255) or 100% transparent (alpha=0),
+    so it never bleeds into the magenta transparent key outside the pond."""
+    # Build a smooth puff density field (0..1) from 6-8 overlapping elliptical puffs
+    n_puffs = random.randint(6, 8)
+    puffs = []
+    for i in range(n_puffs):
+        t = (i + 0.5) / n_puffs
+        arch = math.sin(t * math.pi)
+        cx = width * (0.12 + 0.76 * t) + random.uniform(-6, 6)
+        cy = height * (0.58 - 0.18 * arch) + random.uniform(-4, 4)
+        rx = width * random.uniform(0.14, 0.24) * (0.65 + 0.45 * arch)
+        ry = height * random.uniform(0.24, 0.40) * (0.65 + 0.45 * arch)
+        puffs.append((cx, cy, max(6.0, rx), max(4.0, ry)))
+
+    r, g, b = rgb
+    out = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    px = out.load()
+
+    for y in range(height):
+        row_b = BAYER_4X4[y & 3]
+        for x in range(width):
+            # Max radial falloff across puffs -> smooth organic cloud gradient
+            best = 0.0
+            for cx, cy, rx, ry in puffs:
+                d2 = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2
+                if d2 < 1.0:
+                    val = 1.0 - d2
+                    if val > best:
+                        best = val
+            if best > 0.04:
+                # Cap density at ~0.50 so even the core is airy checkerboard dither
+                density = best * 0.52
+                threshold = (row_b[x & 3] + 0.5) / 16.0
+                if density > threshold:
+                    px[x, y] = (r, g, b, 255)
+    return out
+
+
 class CloudBlob:
-    """Organic pixel-art cloud (used for pond cloud shadows or drifting rain mist)."""
+    """Organic pixel-art cloud (shadow on pond or oldschool dithered mist across window)."""
     def __init__(self, kind: str = "shadow", start_x: float | None = None):
         self.kind = kind
         if kind == "mist":
-            w = random.randint(145, 215)
-            h = random.randint(62, 94)
-            col = (218, 232, 246, random.randint(36, 54))
-            self.vx = random.uniform(0.18, 0.34)
-            self.y = random.uniform(55.0, 150.0)
+            w = random.randint(180, 260)
+            h = random.randint(52, 82)
+            self.sprite = make_dithered_mist_sprite(w, h, (216, 228, 240))
+            self.vx = random.uniform(0.20, 0.36)
+            self.y = random.uniform(45.0, 155.0)
         else:
             w = random.randint(76, 124)
             h = random.randint(34, 56)
             col = (16, 28, 54, random.randint(34, 48))
+            self.sprite = make_pixel_cloud_sprite(w, h, col)
             self.vx = random.uniform(0.24, 0.44)
             self.y = random.uniform(50.0, 145.0)
 
-        self.sprite = make_pixel_cloud_sprite(w, h, col)
         self.w = w
         self.h = h
         self.x = start_x if start_x is not None else float(-w - 10)
-        self.vy = random.uniform(-0.03, 0.04)
+        self.vy = random.uniform(-0.02, 0.03)
 
     def update(self) -> bool:
         self.x += self.vx
         self.y += self.vy
         return self.x < W + 24
 
-    def composite_onto(self, target: Image.Image):
+    def composite_onto(self, target: Image.Image, fade_window_edges: bool = False):
         dx = int(self.x)
         dy = int(self.y - self.h / 2)
         src_x0 = max(0, -dx)
@@ -496,7 +548,30 @@ class CloudBlob:
         if src_x1 <= src_x0 or src_y1 <= src_y0:
             return
         crop = self.sprite.crop((src_x0, src_y0, src_x1, src_y1))
-        target.alpha_composite(crop, (max(0, dx), max(0, dy)))
+        dst_x, dst_y = max(0, dx), max(0, dy)
+
+        if fade_window_edges:
+            # Dissolve dithered mist into sparser pixels near window edges (24px margin)
+            tw, th = target.size
+            cw, ch = crop.size
+            cpx = crop.load()
+            margin_x, margin_y = 28, 18
+            for ly in range(ch):
+                wy = dst_y + ly
+                ey = min(wy, th - 1 - wy)
+                fy = ey / margin_y if ey < margin_y else 1.0
+                row_b = BAYER_4X4[wy & 3]
+                for lx in range(cw):
+                    if cpx[lx, ly][3] == 0:
+                        continue
+                    wx = dst_x + lx
+                    ex = min(wx, tw - 1 - wx)
+                    fx = ex / margin_x if ex < margin_x else 1.0
+                    edge_f = fx * fy
+                    if edge_f < 1.0 and edge_f <= (row_b[wx & 3] + 0.5) / 16.0:
+                        cpx[lx, ly] = (0, 0, 0, 0)
+
+        target.alpha_composite(crop, (dst_x, dst_y))
 
 
 class Firefly:
@@ -825,11 +900,18 @@ class PebblesApp:
         self.shooting_star: ShootingStar | None = None
         self.tick_count = 0
 
-        self.weather = "cloudy"  # "clear" | "cloudy" | "light_rain" | "heavy_rain" (no rain by default)
+        # Independent weather aspect toggles (no rain by default)
+        self.rain_level = "off"       # "off" | "light" | "heavy"
+        self.show_cloud_shadows = True
+        self.show_mist = False
+        self.show_glints = True
+        self.show_shimmer = True
+
         self.override_hour: float | None = None  # None = real system time
         self.last_time_bucket = -1
         self.water_frames: list[Image.Image] = []
         self.ripple_color = (206, 244, 252)
+        self.debug_win: tk.Toplevel | None = None
         self.apply_time_of_day_colors()
 
         self.ripples: list[EffectAnim] = []
@@ -856,22 +938,7 @@ class PebblesApp:
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="+ Add Random Frog", command=self.add_random_frog)
         self.menu.add_command(label="Reroll All Frogs", command=self.reroll_frogs)
-
-        weather_menu = tk.Menu(self.menu, tearoff=0)
-        weather_menu.add_command(label="Clear", command=lambda: self.set_weather("clear"))
-        weather_menu.add_command(label="Cloudy (Shadows)", command=lambda: self.set_weather("cloudy"))
-        weather_menu.add_command(label="Light Rain", command=lambda: self.set_weather("light_rain"))
-        weather_menu.add_command(label="Heavy Rain (Mist)", command=lambda: self.set_weather("heavy_rain"))
-        self.menu.add_cascade(label="Weather", menu=weather_menu)
-
-        time_menu = tk.Menu(self.menu, tearoff=0)
-        time_menu.add_command(label="Auto (Real Time)", command=lambda: self.set_override_hour(None))
-        time_menu.add_command(label="Dawn (06:00)", command=lambda: self.set_override_hour(6.0))
-        time_menu.add_command(label="Day (13:00)", command=lambda: self.set_override_hour(13.0))
-        time_menu.add_command(label="Sunset (18:30)", command=lambda: self.set_override_hour(18.5))
-        time_menu.add_command(label="Night (23:00)", command=lambda: self.set_override_hour(23.0))
-        self.menu.add_cascade(label="Time of Day", menu=time_menu)
-
+        self.menu.add_command(label="Debug (Weather & Time)...", command=self.open_debug_window)
         self.menu.add_separator()
         self.menu.add_command(label="Quit", command=self.root.destroy)
 
@@ -921,15 +988,117 @@ class PebblesApp:
         ]
         self.splash_frames = [tint_grayscale(fr, splash_col, self.splash_max_luma) for fr in self.splash_raw_frames]
 
-    def set_weather(self, mode: str):
-        self.weather = mode
-        if mode in ("cloudy", "light_rain", "heavy_rain") and not self.cloud_shadows:
-            self.cloud_shadows.append(CloudBlob("shadow", start_x=20.0))
-        if mode == "heavy_rain" and not self.mist_clouds:
-            self.mist_clouds.append(CloudBlob("mist", start_x=30.0))
-            self.mist_clouds.append(CloudBlob("mist", start_x=160.0))
-        elif mode != "heavy_rain":
-            self.mist_clouds.clear()
+    def open_debug_window(self):
+        if self.debug_win is not None and self.debug_win.winfo_exists():
+            self.debug_win.lift()
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("Pebbles Debug")
+        win.resizable(False, False)
+        win.wm_attributes("-topmost", True)
+        self.debug_win = win
+
+        pad = {"padx": 10, "pady": 4}
+
+        # --- Weather section (independent toggles) ---
+        wf = tk.LabelFrame(win, text="Weather", padx=8, pady=6)
+        wf.pack(fill="x", **pad)
+
+        rain_var = tk.StringVar(value=self.rain_level)
+        tk.Label(wf, text="Rain:").grid(row=0, column=0, sticky="w")
+        for col, (lbl, val) in enumerate((("Off", "off"), ("Light", "light"), ("Heavy", "heavy")), start=1):
+            tk.Radiobutton(
+                wf, text=lbl, variable=rain_var, value=val,
+                command=lambda: setattr(self, "rain_level", rain_var.get()),
+            ).grid(row=0, column=col, sticky="w")
+
+        shadows_var = tk.BooleanVar(value=self.show_cloud_shadows)
+        def on_shadows():
+            self.show_cloud_shadows = shadows_var.get()
+            if self.show_cloud_shadows and not self.cloud_shadows:
+                self.cloud_shadows.append(CloudBlob("shadow", start_x=20.0))
+            elif not self.show_cloud_shadows:
+                self.cloud_shadows.clear()
+        tk.Checkbutton(wf, text="Cloud Shadows", variable=shadows_var, command=on_shadows).grid(
+            row=1, column=0, columnspan=4, sticky="w"
+        )
+
+        mist_var = tk.BooleanVar(value=self.show_mist)
+        def on_mist():
+            self.show_mist = mist_var.get()
+            if self.show_mist and not self.mist_clouds:
+                self.mist_clouds.append(CloudBlob("mist", start_x=20.0))
+                self.mist_clouds.append(CloudBlob("mist", start_x=150.0))
+            elif not self.show_mist:
+                self.mist_clouds.clear()
+        tk.Checkbutton(wf, text="Mist (Dithered)", variable=mist_var, command=on_mist).grid(
+            row=2, column=0, columnspan=4, sticky="w"
+        )
+
+        shimmer_var = tk.BooleanVar(value=self.show_shimmer)
+        tk.Checkbutton(
+            wf, text="Water Shimmer (splash)", variable=shimmer_var,
+            command=lambda: setattr(self, "show_shimmer", shimmer_var.get()),
+        ).grid(row=3, column=0, columnspan=4, sticky="w")
+
+        glints_var = tk.BooleanVar(value=self.show_glints)
+        tk.Checkbutton(
+            wf, text="Sun Glints", variable=glints_var,
+            command=lambda: setattr(self, "show_glints", glints_var.get()),
+        ).grid(row=4, column=0, columnspan=4, sticky="w")
+
+        # --- Time of Day section ---
+        tf = tk.LabelFrame(win, text="Time of Day", padx=8, pady=6)
+        tf.pack(fill="x", **pad)
+
+        auto_var = tk.BooleanVar(value=(self.override_hour is None))
+        hour_var = tk.DoubleVar(value=self.current_hour())
+        time_lbl = tk.Label(tf, text="")
+
+        def fmt_hour(h: float) -> str:
+            hh = int(h) % 24
+            mm = int((h - int(h)) * 60)
+            return f"{hh:02d}:{mm:02d}"
+
+        def update_time_label():
+            mode_txt = "Auto" if auto_var.get() else "Manual"
+            time_lbl.configure(text=f"{fmt_hour(self.current_hour())} ({mode_txt})")
+
+        def on_auto():
+            if auto_var.get():
+                self.set_override_hour(None)
+                hour_var.set(self.current_hour())
+            else:
+                self.set_override_hour(hour_var.get())
+            update_time_label()
+
+        def on_slider(val: str):
+            h = float(val)
+            if auto_var.get():
+                auto_var.set(False)
+            self.set_override_hour(h)
+            update_time_label()
+
+        tk.Checkbutton(tf, text="Auto (Real Time)", variable=auto_var, command=on_auto).pack(anchor="w")
+        time_lbl.pack(anchor="w")
+        tk.Scale(
+            tf, from_=0.0, to=23.95, resolution=0.1, orient="horizontal",
+            length=210, showvalue=False, variable=hour_var, command=on_slider,
+        ).pack(fill="x")
+
+        # Quick jump buttons for convenience
+        qrow = tk.Frame(tf)
+        qrow.pack(fill="x", pady=(4, 0))
+        for lbl, hval in (("Dawn", 6.0), ("Day", 13.0), ("Sunset", 18.2), ("Night", 23.0)):
+            def jump(hv=hval):
+                auto_var.set(False)
+                hour_var.set(hv)
+                self.set_override_hour(hv)
+                update_time_label()
+            tk.Button(qrow, text=lbl, width=6, command=jump).pack(side="left", padx=2)
+
+        update_time_label()
 
     def make_random_frog_layers(self):
         body = random.choice(self.bodies)
@@ -1084,7 +1253,7 @@ class PebblesApp:
         is_day = 7.8 < hour < 17.0
 
         # 0. Passing sculpted pixel-art cloud shadows (clipped to water mask)
-        if self.weather in ("cloudy", "light_rain", "heavy_rain"):
+        if self.show_cloud_shadows:
             for cs in self.cloud_shadows:
                 cs.composite_onto(overlay)
 
@@ -1116,7 +1285,7 @@ class PebblesApp:
                 draw.line((x0, y, x1, y), fill=col)
 
         # 2. Daytime soft sun glints
-        if is_day and self.weather in ("clear", "cloudy"):
+        if is_day and self.show_glints:
             for g in self.glints:
                 a = g.alpha()
                 if a > 10:
@@ -1190,14 +1359,10 @@ class PebblesApp:
                 ey = int(fy + 4 - emo.size[1] / 2)
                 canvas.alpha_composite(emo, (ex, ey))
 
-        # Translucent drifting mist clouds during heavy rain (clipped to pond mask to avoid magenta bleed)
-        if self.weather == "heavy_rain" and self.mist_clouds:
-            mist_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        # Oldschool 1-bit dithered mist clouds clipped smoothly at the WINDOW edges (not the lake!)
+        if self.show_mist and self.mist_clouds:
             for mc in self.mist_clouds:
-                mc.composite_onto(mist_layer)
-            mist_clipped = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            mist_clipped.paste(mist_layer, (0, 0), self.water_alpha)
-            canvas.alpha_composite(mist_clipped)
+                mc.composite_onto(canvas, fade_window_edges=True)
 
         # Night fireflies floating above the pond (clipped to pond mask to avoid magenta halo)
         if hour >= 20.2 or hour < 4.8:
@@ -1224,35 +1389,34 @@ class PebblesApp:
         hour = self.current_hour()
 
         if self.water_spots:
-            if self.weather == "light_rain":
-                # Light rain: moderate fast ripples
+            # Rain ripples
+            if self.rain_level == "light":
                 if random.random() < 0.24:
                     rx, ry = random.choice(self.water_spots)
                     self.spawn_ripple(rx, ry)
-            elif self.weather == "heavy_rain":
-                # Heavy rain: dense fast ripples + mist clouds
+            elif self.rain_level == "heavy":
                 if random.random() < 0.62:
                     rx, ry = random.choice(self.water_spots)
                     self.spawn_ripple(rx, ry)
                 if random.random() < 0.28:
                     rx, ry = random.choice(self.water_spots)
                     self.spawn_ripple(rx, ry)
-            else:
-                # Clear / Cloudy: NO ambient ripples, only gentle water shimmer from splash.png
-                if random.random() < 0.14:
-                    rx, ry = random.choice(self.water_spots)
-                    self.spawn_splash(rx, ry)
 
-            # Passing sculpted cloud shadows when cloudy or raining
-            if self.weather in ("cloudy", "light_rain", "heavy_rain") and len(self.cloud_shadows) < 2 and random.random() < 0.010:
+            # Calm water shimmer from splash.png
+            if self.show_shimmer and self.rain_level == "off" and random.random() < 0.14:
+                rx, ry = random.choice(self.water_spots)
+                self.spawn_splash(rx, ry)
+
+            # Passing sculpted cloud shadows
+            if self.show_cloud_shadows and len(self.cloud_shadows) < 2 and random.random() < 0.010:
                 self.cloud_shadows.append(CloudBlob("shadow"))
 
-            # Drifting translucent mist clouds in heavy rain
-            if self.weather == "heavy_rain" and len(self.mist_clouds) < 3 and random.random() < 0.014:
+            # Drifting oldschool dithered mist clouds across the window
+            if self.show_mist and len(self.mist_clouds) < 3 and random.random() < 0.014:
                 self.mist_clouds.append(CloudBlob("mist"))
 
             # Daytime sun glints
-            if 7.8 < hour < 17.0 and self.weather in ("clear", "cloudy") and random.random() < 0.18:
+            if 7.8 < hour < 17.0 and self.show_glints and random.random() < 0.18:
                 gx, gy = random.choice(self.water_spots)
                 self.glints.append(SunGlint(gx, gy))
 
