@@ -172,6 +172,37 @@ def tint_grayscale(img: Image.Image, rgb: tuple[int, int, int], max_luma: int | 
     return out
 
 
+def make_wobbly_water_frame(
+    water_raw: Image.Image,
+    rgb: tuple[int, int, int],
+    max_luma: int,
+    phase: float,
+) -> Image.Image:
+    """Create a tinted water frame whose internal color-band boundaries gently wobble
+    while keeping the pond's outer shore silhouette rock-solid."""
+    r_t, g_t, b_t = rgb
+    src = water_raw.convert("RGBA")
+    px = src.load()
+    w, h = src.size
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    opx = out.load()
+
+    for y in range(h):
+        dx = int(round(math.sin(y * 0.16 + phase) * 1.5))
+        for x in range(w):
+            orig_r, _, _, a = px[x, y]
+            if not a:
+                continue
+            sx = x + dx
+            if 0 <= sx < w and px[sx, y][3] > 200:
+                luma = px[sx, y][0]
+            else:
+                luma = orig_r
+            f = min(1.0, luma / max_luma)
+            opx[x, y] = (int(r_t * f), int(g_t * f), int(b_t * f), a)
+    return out
+
+
 def tint_emotion_frame(
     img: Image.Image,
     palette: tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
@@ -378,6 +409,32 @@ class ShootingStar:
         self.y += self.vy
         self.age += 1
         return self.age < self.max_age
+
+
+class CloudShadow:
+    """Soft drifting cloud shadow clipped to the pond surface."""
+    def __init__(self, start_x: float | None = None):
+        self.x = start_x if start_x is not None else -95.0
+        self.y = random.uniform(55.0, 155.0)
+        self.vx = random.uniform(0.22, 0.42)
+        self.vy = random.uniform(-0.04, 0.06)
+        self.rx = random.randint(36, 56)
+        self.ry = random.randint(16, 26)
+        self.puff_dx = random.randint(-20, 20)
+        self.puff_dy = random.randint(-8, 8)
+        self.alpha = random.randint(34, 48)
+
+    def update(self) -> bool:
+        self.x += self.vx
+        self.y += self.vy
+        return self.x - self.rx < W + 40
+
+    def draw(self, draw: ImageDraw.ImageDraw):
+        col = (16, 28, 54, self.alpha)
+        x, y, rx, ry = self.x, self.y, self.rx, self.ry
+        draw.ellipse((x - rx, y - ry, x + rx, y + ry), fill=col)
+        px, py = x + self.puff_dx, y + self.puff_dy
+        draw.ellipse((px - rx * 0.72, py - ry * 0.8, px + rx * 0.72, py + ry * 0.8), fill=col)
 
 
 class Firefly:
@@ -700,27 +757,15 @@ class PebblesApp:
             for _ in range(4)
         ] if self.water_spots else []
 
-        # Subtle drifting horizontal wave mirage bands inside the pond
-        self.wave_mirages: list[tuple[int, int, int, float, float]] = []
-        if self.water_spots:
-            chosen_w = random.sample(self.water_spots, min(7, len(self.water_spots)))
-            for wx, wy in chosen_w:
-                self.wave_mirages.append((
-                    wx,
-                    wy,
-                    random.randint(10, 22),
-                    random.uniform(0, math.tau),
-                    random.uniform(0.025, 0.045),
-                ))
-
+        self.cloud_shadows: list[CloudShadow] = [CloudShadow(start_x=random.uniform(40.0, 180.0))]
         self.glints: list[SunGlint] = []
         self.shooting_star: ShootingStar | None = None
         self.tick_count = 0
 
-        self.raining = False  # Always calm by default
+        self.weather = "cloudy"  # "clear" | "cloudy" | "rain" (no rain by default)
         self.override_hour: float | None = None  # None = real system time
         self.last_time_bucket = -1
-        self.water_tint_cycle: list[Image.Image] = []
+        self.water_frames: list[Image.Image] = []
         self.ripple_color = (206, 244, 252)
         self.apply_time_of_day_colors()
 
@@ -748,7 +793,12 @@ class PebblesApp:
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="+ Add Random Frog", command=self.add_random_frog)
         self.menu.add_command(label="Reroll All Frogs", command=self.reroll_frogs)
-        self.menu.add_command(label="Toggle Rain", command=self.toggle_rain)
+
+        weather_menu = tk.Menu(self.menu, tearoff=0)
+        weather_menu.add_command(label="Clear", command=lambda: self.set_weather("clear"))
+        weather_menu.add_command(label="Cloudy (Shadows)", command=lambda: self.set_weather("cloudy"))
+        weather_menu.add_command(label="Rain", command=lambda: self.set_weather("rain"))
+        self.menu.add_cascade(label="Weather", menu=weather_menu)
 
         time_menu = tk.Menu(self.menu, tearoff=0)
         time_menu.add_command(label="Auto (Real Time)", command=lambda: self.set_override_hour(None))
@@ -784,19 +834,22 @@ class PebblesApp:
         water_col, ripple_col, splash_col = get_pond_colors_for_hour(hour_float)
         self.ripple_color = ripple_col
 
-        # Pre-cache a subtle 8-step living tint drift cycle for the pond water
-        self.water_tint_cycle = []
-        steps = 8
+        # Pre-cache a smooth 12-frame loop: gentle internal color-band wobble + ultra-subtle tint drift
+        self.water_frames = []
+        steps = 12
         for i in range(steps):
-            s = math.sin(math.tau * i / steps)
+            phase = math.tau * i / steps
+            s = math.sin(phase)
             shifted = (
-                max(0, min(255, int(water_col[0] + s * 4))),
-                max(0, min(255, int(water_col[1] + s * 6))),
-                max(0, min(255, int(water_col[2] - s * 5))),
+                max(0, min(255, int(water_col[0] + s * 2))),
+                max(0, min(255, int(water_col[1] + s * 2.5))),
+                max(0, min(255, int(water_col[2] - s * 2))),
             )
-            self.water_tint_cycle.append(tint_grayscale(self.water_raw, shifted, self.water_max_luma))
+            self.water_frames.append(
+                make_wobbly_water_frame(self.water_raw, shifted, self.water_max_luma, phase)
+            )
 
-        self.water_img = self.water_tint_cycle[0]
+        self.water_img = self.water_frames[0]
         self.ripple_frames = [tint_grayscale(fr, ripple_col, self.ripple_max_luma) for fr in self.ripple_raw_frames]
         self.big_ripple_frames = [
             fr.resize((fr.size[0] * 2, fr.size[1] * 2), Image.Resampling.NEAREST)
@@ -804,8 +857,10 @@ class PebblesApp:
         ]
         self.splash_frames = [tint_grayscale(fr, splash_col, self.splash_max_luma) for fr in self.splash_raw_frames]
 
-    def toggle_rain(self):
-        self.raining = not self.raining
+    def set_weather(self, mode: str):
+        self.weather = mode
+        if mode == "cloudy" and not self.cloud_shadows:
+            self.cloud_shadows.append(CloudShadow(start_x=20.0))
 
     def make_random_frog_layers(self):
         body = random.choice(self.bodies)
@@ -959,14 +1014,10 @@ class PebblesApp:
         is_night = hour >= 20.2 or hour < 4.8
         is_day = 7.8 < hour < 17.0
 
-        # 0. Subtle wave mirage shimmer (gentle drifting horizontal light lines)
-        rc = self.ripple_color
-        for wx, wy, wlen, phase, speed in self.wave_mirages:
-            sway = math.sin(self.tick_count * speed + phase)
-            dx = int(sway * 5.0)
-            a = int(16 + 20 * ((sway + 1.0) * 0.5))
-            half = wlen // 2
-            draw.line((wx - half + dx, wy, wx + half + dx, wy), fill=(rc[0], rc[1], rc[2], a))
+        # 0. Passing cloud shadows (clipped to water mask)
+        if self.weather in ("cloudy", "rain"):
+            for cs in self.cloud_shadows:
+                cs.draw(draw)
 
         # 1. Dawn / Sunset shimmering sun reflection on water
         if is_dawn or is_sunset:
@@ -996,7 +1047,7 @@ class PebblesApp:
                 draw.line((x0, y, x1, y), fill=col)
 
         # 2. Daytime soft sun glints
-        if is_day and not self.raining:
+        if is_day and self.weather != "rain":
             for g in self.glints:
                 a = g.alpha()
                 if a > 10:
@@ -1031,10 +1082,10 @@ class PebblesApp:
         hour = self.current_hour()
         canvas = Image.new("RGBA", (W, H), (255, 0, 255, 255))
 
-        # Slowly cycle through pre-cached subtle water tint frames (~10s full period)
-        if self.water_tint_cycle:
-            t_idx = (self.tick_count // 28) % len(self.water_tint_cycle)
-            canvas.alpha_composite(self.water_tint_cycle[t_idx])
+        # Smoothly cycle through pre-cached wobbly water frames
+        if self.water_frames:
+            w_idx = (self.tick_count // 10) % len(self.water_frames)
+            canvas.alpha_composite(self.water_frames[w_idx])
         else:
             canvas.alpha_composite(self.water_img)
 
@@ -1093,7 +1144,7 @@ class PebblesApp:
         hour = self.current_hour()
 
         if self.water_spots:
-            if self.raining:
+            if self.weather == "rain":
                 if random.random() < 0.55:
                     rx, ry = random.choice(self.water_spots)
                     self.spawn_splash(rx, ry)
@@ -1102,8 +1153,12 @@ class PebblesApp:
                     rx, ry = random.choice(self.water_spots)
                     self.spawn_ripple(rx, ry)
 
+            # Passing cloud shadows when cloudy or raining
+            if self.weather in ("cloudy", "rain") and len(self.cloud_shadows) < 2 and random.random() < 0.008:
+                self.cloud_shadows.append(CloudShadow())
+
             # Daytime sun glints
-            if 7.8 < hour < 17.0 and not self.raining and random.random() < 0.18:
+            if 7.8 < hour < 17.0 and self.weather != "rain" and random.random() < 0.18:
                 gx, gy = random.choice(self.water_spots)
                 self.glints.append(SunGlint(gx, gy))
 
@@ -1112,6 +1167,7 @@ class PebblesApp:
                 sx, sy = random.choice(self.water_spots)
                 self.shooting_star = ShootingStar(float(sx), float(sy))
 
+        self.cloud_shadows = [cs for cs in self.cloud_shadows if cs.update()]
         self.glints = [g for g in self.glints if g.update()]
         if self.shooting_star is not None and not self.shooting_star.update():
             self.shooting_star = None
