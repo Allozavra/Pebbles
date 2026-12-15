@@ -411,11 +411,11 @@ class Frog:
 
     # Personality presets: (name, breath_speed_range, idle_range, hop_speed, hop_arc, cursor_mode, sleep_chance)
     PERSONALITIES = [
-        ("curious", (0.055, 0.080), (50,  140), 0.09, 11.0, "toward", 0.08),
-        ("shy",     (0.065, 0.095), (65,  170), 0.11, 12.0, "away",   0.10),
-        ("chill",   (0.032, 0.050), (130, 300), 0.07,  8.5, "ignore", 0.22),
-        ("hyper",   (0.080, 0.115), (25,   85), 0.12, 14.0, "ignore", 0.04),
-        ("sleepy",  (0.025, 0.040), (160, 360), 0.06,  7.5, "ignore", 0.55),
+        ("curious", (0.055, 0.080), (160, 320), 0.10, 11.0, "toward", 0.08),
+        ("shy",     (0.065, 0.095), (180, 360), 0.12, 12.0, "away",   0.10),
+        ("chill",   (0.032, 0.050), (220, 440), 0.07,  8.5, "ignore", 0.22),
+        ("hyper",   (0.080, 0.115), (70,  160), 0.12, 14.0, "ignore", 0.04),
+        ("sleepy",  (0.025, 0.040), (260, 500), 0.06,  7.5, "ignore", 0.55),
     ]
 
     def __init__(
@@ -547,35 +547,33 @@ class Frog:
                 self.y = self.start_y + (self.target_y - self.start_y) * t
             return
 
-        # React to cursor if curious or shy
+        # React eagerly to cursor if curious or shy (much more frequent than random idle hops)
         if cursor_pos is not None and self.cursor_mode != "ignore" and self.cursor_cooldown == 0 and valid_spots:
             cx, cy = cursor_pos
             dist = math.hypot(cx - self.x, cy - self.y)
-            if self.cursor_mode == "away" and dist < 52:
-                # Hop away from cursor
+            if self.cursor_mode == "away" and dist < 76:
                 farther = [
                     p for p in valid_spots
-                    if 18 <= math.hypot(p[0] - self.x, p[1] - self.y) <= 70
+                    if 18 <= math.hypot(p[0] - self.x, p[1] - self.y) <= 80
                     and math.hypot(p[0] - cx, p[1] - cy) > dist + 14
                 ]
                 if farther:
                     tx, ty = random.choice(farther)
                     spawn_ripple_cb(int(self.x), int(self.y))
                     self.start_hop(tx, ty)
-                    self.cursor_cooldown = 35
+                    self.cursor_cooldown = 8
                     return
-            elif self.cursor_mode == "toward" and 24 < dist < 110 and random.random() < 0.08:
-                # Hop closer to cursor
+            elif self.cursor_mode == "toward" and 18 < dist < 160 and random.random() < 0.35:
                 closer = [
                     p for p in valid_spots
-                    if 12 <= math.hypot(p[0] - self.x, p[1] - self.y) <= 55
+                    if 12 <= math.hypot(p[0] - self.x, p[1] - self.y) <= 65
                     and math.hypot(p[0] - cx, p[1] - cy) < dist - 8
                 ]
                 if closer:
                     tx, ty = random.choice(closer)
                     spawn_ripple_cb(int(self.x), int(self.y))
                     self.start_hop(tx, ty)
-                    self.cursor_cooldown = 40
+                    self.cursor_cooldown = 12
                     return
 
         self.idle_timer -= 1
