@@ -29,13 +29,13 @@ TRANSPARENT_KEY = "#ff00ff"  # Magenta key color for Windows window transparency
 
 # 24-hour pond color keyframes: (hour, water_rgb, ripple_rgb, splash_rgb)
 TIME_KEYFRAMES = [
-    (0.0,  (56,  78,  134), (138, 174, 232), (176, 206, 250)),  # Midnight
-    (5.5,  (148, 138, 186), (242, 210, 228), (255, 232, 240)),  # Dawn
-    (8.5,  (92,  194, 186), (212, 250, 244), (236, 255, 252)),  # Morning
-    (13.0, (76,  184, 224), (206, 244, 255), (235, 252, 255)),  # Noon
-    (18.0, (176, 140, 158), (252, 214, 182), (255, 234, 212)),  # Sunset
-    (21.0, (68,  96,  158), (158, 190, 240), (194, 218, 252)),  # Dusk
-    (24.0, (56,  78,  134), (138, 174, 232), (176, 206, 250)),  # Wrap to Midnight
+    (0.0,  (46,  66,  108), (128, 168, 224), (172, 204, 248)),  # Midnight (dreamy indigo)
+    (5.5,  (118, 142, 168), (244, 212, 218), (255, 232, 238)),  # Dawn (misty lilac-teal)
+    (8.5,  (88,  178, 168), (204, 246, 238), (232, 255, 250)),  # Morning (sage turquoise)
+    (13.0, (78,  172, 196), (206, 244, 252), (234, 252, 255)),  # Midday (serene lagoon)
+    (18.0, (136, 128, 154), (252, 212, 174), (255, 232, 206)),  # Sunset (rosy slate & apricot)
+    (21.0, (62,  86,  136), (154, 186, 234), (192, 216, 250)),  # Dusk (calm periwinkle)
+    (24.0, (46,  66,  108), (128, 168, 224), (172, 204, 248)),  # Wrap to Midnight
 ]
 
 
@@ -332,12 +332,13 @@ def make_shadow_sprite(w: int, h: int, alpha: int) -> Image.Image:
 
 
 class EffectAnim:
-    def __init__(self, x: int, y: int, speed: int = 5):
+    def __init__(self, x: int, y: int, speed: int = 5, big: bool = False):
         self.x = x
         self.y = y
         self.frame = 0
         self.tick = 0
         self.speed = speed
+        self.big = big
 
     def update(self, max_frames: int) -> bool:
         self.tick += 1
@@ -701,13 +702,28 @@ class PebblesApp:
             for _ in range(4)
         ] if self.water_spots else []
 
+        # Subtle drifting horizontal wave mirage bands inside the pond
+        self.wave_mirages: list[tuple[int, int, int, float, float]] = []
+        if self.water_spots:
+            chosen_w = random.sample(self.water_spots, min(7, len(self.water_spots)))
+            for wx, wy in chosen_w:
+                self.wave_mirages.append((
+                    wx,
+                    wy,
+                    random.randint(10, 22),
+                    random.uniform(0, math.tau),
+                    random.uniform(0.025, 0.045),
+                ))
+
         self.glints: list[SunGlint] = []
         self.shooting_star: ShootingStar | None = None
         self.tick_count = 0
 
-        self.raining = False
+        self.raining = False  # Always calm by default
         self.override_hour: float | None = None  # None = real system time
         self.last_time_bucket = -1
+        self.water_tint_cycle: list[Image.Image] = []
+        self.ripple_color = (206, 244, 252)
         self.apply_time_of_day_colors()
 
         self.ripples: list[EffectAnim] = []
@@ -768,8 +784,26 @@ class PebblesApp:
             return
         self.last_time_bucket = bucket
         water_col, ripple_col, splash_col = get_pond_colors_for_hour(hour_float)
-        self.water_img = tint_grayscale(self.water_raw, water_col, self.water_max_luma)
+        self.ripple_color = ripple_col
+
+        # Pre-cache a subtle 8-step living tint drift cycle for the pond water
+        self.water_tint_cycle = []
+        steps = 8
+        for i in range(steps):
+            s = math.sin(math.tau * i / steps)
+            shifted = (
+                max(0, min(255, int(water_col[0] + s * 4))),
+                max(0, min(255, int(water_col[1] + s * 6))),
+                max(0, min(255, int(water_col[2] - s * 5))),
+            )
+            self.water_tint_cycle.append(tint_grayscale(self.water_raw, shifted, self.water_max_luma))
+
+        self.water_img = self.water_tint_cycle[0]
         self.ripple_frames = [tint_grayscale(fr, ripple_col, self.ripple_max_luma) for fr in self.ripple_raw_frames]
+        self.big_ripple_frames = [
+            fr.resize((fr.size[0] * 2, fr.size[1] * 2), Image.Resampling.NEAREST)
+            for fr in self.ripple_frames
+        ]
         self.splash_frames = [tint_grayscale(fr, splash_col, self.splash_max_luma) for fr in self.splash_raw_frames]
 
     def toggle_rain(self):
@@ -811,8 +845,12 @@ class PebblesApp:
         for _ in range(count):
             self.add_random_frog()
 
-    def spawn_ripple(self, x: int, y: int):
-        self.ripples.append(EffectAnim(x, y, speed=random.randint(4, 7)))
+    def spawn_ripple(self, x: int, y: int, big: bool = False):
+        self.ripples.append(EffectAnim(x, y, speed=random.randint(4, 6), big=big))
+
+    def spawn_frog_ripple(self, x: int, y: int):
+        # Larger ripple centered under the frog's base so it is clearly visible around the body
+        self.spawn_ripple(x, y + 6, big=True)
 
     def spawn_splash(self, x: int, y: int):
         self.splashes.append(EffectAnim(x, y, speed=random.randint(3, 5)))
@@ -844,6 +882,7 @@ class PebblesApp:
             frog.hopping = False
             frog.wake_up()
             frog.trigger_emotion()
+            self.spawn_frog_ripple(int(frog.x), int(frog.y))
             frog.interaction = "pressed"
             self._drag_start = None
             return
@@ -880,7 +919,7 @@ class PebblesApp:
             if was_dragged:
                 nx, ny = self.nearest_water_spot(frog.x, frog.y)
                 frog.x, frog.y = float(nx), float(ny)
-            self.spawn_ripple(int(frog.x), int(frog.y))
+            self.spawn_frog_ripple(int(frog.x), int(frog.y))
             self._active_frog = None
             return
 
@@ -921,6 +960,15 @@ class PebblesApp:
         is_sunset = 17.0 <= hour <= 20.2
         is_night = hour >= 20.2 or hour < 4.8
         is_day = 7.8 < hour < 17.0
+
+        # 0. Subtle wave mirage shimmer (gentle drifting horizontal light lines)
+        rc = self.ripple_color
+        for wx, wy, wlen, phase, speed in self.wave_mirages:
+            sway = math.sin(self.tick_count * speed + phase)
+            dx = int(sway * 5.0)
+            a = int(16 + 20 * ((sway + 1.0) * 0.5))
+            half = wlen // 2
+            draw.line((wx - half + dx, wy, wx + half + dx, wy), fill=(rc[0], rc[1], rc[2], a))
 
         # 1. Dawn / Sunset shimmering sun reflection on water
         if is_dawn or is_sunset:
@@ -984,14 +1032,21 @@ class PebblesApp:
     def render_frame(self):
         hour = self.current_hour()
         canvas = Image.new("RGBA", (W, H), (255, 0, 255, 255))
-        canvas.alpha_composite(self.water_img)
 
-        # Time-of-day reflections on water
+        # Slowly cycle through pre-cached subtle water tint frames (~10s full period)
+        if self.water_tint_cycle:
+            t_idx = (self.tick_count // 28) % len(self.water_tint_cycle)
+            canvas.alpha_composite(self.water_tint_cycle[t_idx])
+        else:
+            canvas.alpha_composite(self.water_img)
+
+        # Time-of-day reflections & subtle wave mirage on water
         self.draw_water_atmosphere(canvas, hour)
 
-        # Draw ripples
+        # Draw ripples (normal and large frog ripples)
         for rip in self.ripples:
-            fr = self.ripple_frames[rip.frame]
+            frames = self.big_ripple_frames if rip.big else self.ripple_frames
+            fr = frames[rip.frame]
             rw, rh = fr.size
             canvas.alpha_composite(fr, (rip.x - rw // 2, rip.y - rh // 2))
 
@@ -1075,7 +1130,7 @@ class PebblesApp:
 
         for frog in self.frogs:
             frog.update_emotion()
-            frog.update(self.frog_spots, self.spawn_ripple, self.cursor_pos)
+            frog.update(self.frog_spots, self.spawn_frog_ripple, self.cursor_pos)
 
         self.render_frame()
         self.root.after(45, self.loop)
