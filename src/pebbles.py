@@ -113,10 +113,10 @@ class LayeredWindowRenderer:
 # 24-hour pond color keyframes: (hour, water_rgb, ripple_rgb, splash_rgb)
 TIME_KEYFRAMES = [
     (0.0,  (46,  66,  108), (128, 168, 224), (172, 204, 248)),  # Midnight (dreamy indigo)
-    (5.5,  (118, 142, 168), (244, 212, 218), (255, 232, 238)),  # Dawn (misty lilac-teal)
+    (5.5,  (124, 128, 174), (255, 206, 214), (255, 228, 234)),  # Dawn (rose-lavender mist)
     (8.5,  (88,  178, 168), (204, 246, 238), (232, 255, 250)),  # Morning (sage turquoise)
     (13.0, (78,  172, 196), (206, 244, 252), (234, 252, 255)),  # Midday (serene lagoon)
-    (18.0, (136, 128, 154), (252, 212, 174), (255, 232, 206)),  # Sunset (rosy slate & apricot)
+    (18.0, (132, 108, 146), (255, 198, 146), (255, 226, 186)),  # Sunset (twilight plum & warm amber)
     (21.0, (62,  86,  136), (154, 186, 234), (192, 216, 250)),  # Dusk (calm periwinkle)
     (24.0, (46,  66,  108), (128, 168, 224), (172, 204, 248)),  # Wrap to Midnight
 ]
@@ -509,36 +509,34 @@ def apply_water_wobble(img: Image.Image, phase: float, mask_alpha: Image.Image) 
 
 
 def make_sun_reflection_sprite(is_dawn: bool) -> Image.Image:
-    """Sculpted chunky pixel-art sun reflection matching the cloud art style."""
-    w, h = 72, 48
+    """Concentric chunky pixel-art round sun reflection with rich emotional colors."""
+    w, h = 64, 56
     lw, lh = w // 2, h // 2
-    outer = Image.new("L", (lw, lh), 0)
-    od = ImageDraw.Draw(outer)
-    inner = Image.new("L", (lw, lh), 0)
-    idraw = ImageDraw.Draw(inner)
-
-    # Soft elongated reflection disc + organic lower shimmer lobe (half-res chunky pixels)
-    od.ellipse((4, 3, lw - 5, lh - 10), fill=255)
-    od.ellipse((8, lh // 2 - 2, lw - 9, lh - 3), fill=255)
-    od.ellipse((12, lh - 10, lw - 13, lh - 1), fill=255)
-
-    idraw.ellipse((9, 6, lw - 10, lh - 14), fill=255)
-    idraw.ellipse((13, lh // 2 - 2, lw - 14, lh - 7), fill=255)
+    cx, cy = lw // 2, lh // 2
 
     if is_dawn:
-        col_outer = (255, 192, 186, 56)
-        col_inner = (255, 228, 206, 92)
+        # Tender rose-gold & blush-pink dawn
+        rings = [
+            (13, 10, (255, 126, 168, 52)),   # Wide blush halo
+            ( 9,  7, (255, 174, 138, 112)),  # Warm coral-peach sun disc
+            ( 5,  4, (255, 238, 196, 170)),  # Luminous cream-gold core
+        ]
     else:
-        col_outer = (255, 168, 126, 62)
-        col_inner = (255, 222, 164, 98)
+        # Rich crimson-amber & molten gold sunset
+        rings = [
+            (14, 11, (255, 86,  72,  64)),   # Fiery crimson-coral halo
+            ( 9,  7, (255, 148, 56,  128)),  # Deep tangerine-gold sun disc
+            ( 5,  4, (255, 228, 138, 185)),  # Molten warm sun core
+        ]
 
     out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    o_mask = outer.resize((w, h), Image.Resampling.NEAREST)
-    i_mask = inner.resize((w, h), Image.Resampling.NEAREST)
-    out.paste(Image.new("RGBA", (w, h), col_outer), (0, 0), o_mask)
-    core = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    core.paste(Image.new("RGBA", (w, h), col_inner), (0, 0), i_mask)
-    out.alpha_composite(core)
+    for rx, ry, rgba in rings:
+        mask = Image.new("L", (lw, lh), 0)
+        ImageDraw.Draw(mask).ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=255)
+        big_mask = mask.resize((w, h), Image.Resampling.NEAREST)
+        layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        layer.paste(Image.new("RGBA", (w, h), rgba), (0, 0), big_mask)
+        out.alpha_composite(layer)
     return out
 
 
