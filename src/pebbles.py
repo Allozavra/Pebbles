@@ -4,6 +4,7 @@ Pebbles — lightweight desktop frog pond widget (Python + Tkinter + Pillow).
 
 import colorsys
 import ctypes
+from ctypes import wintypes
 from datetime import datetime
 import glob
 import math
@@ -11,7 +12,7 @@ import os
 import random
 import sys
 import tkinter as tk
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw
 
 if hasattr(sys, "_MEIPASS"):
     BASE_DIR = sys._MEIPASS
@@ -25,7 +26,89 @@ PAT_EFFECT_DIR = os.path.join(ASSETS_DIR, "effects", "pat")
 SCALE = 1.5
 W, H = 320, 200
 WIN_W, WIN_H = int(W * SCALE), int(H * SCALE)
-TRANSPARENT_KEY = "#ff00ff"  # Magenta key color for Windows window transparency
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class _BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [
+        ("BlendOp", ctypes.c_byte),
+        ("BlendFlags", ctypes.c_byte),
+        ("SourceConstantAlpha", ctypes.c_byte),
+        ("AlphaFormat", ctypes.c_byte),
+    ]
+
+
+class LayeredWindowRenderer:
+    """Native Win32 per-pixel alpha renderer via UpdateLayeredWindow (zero magenta key!)."""
+    def __init__(self, hwnd: int, width: int, height: int):
+        self.hwnd = hwnd
+        self.width = width
+        self.height = height
+        self.user32 = ctypes.windll.user32
+        self.gdi32 = ctypes.windll.gdi32
+
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        style = self.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        self.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED)
+
+        self.hdc_screen = self.user32.GetDC(0)
+        self.hdc_mem = self.gdi32.CreateCompatibleDC(self.hdc_screen)
+
+        bmi = _BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.biWidth = width
+        bmi.biHeight = -height  # top-down DIB
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        self.bits = ctypes.c_void_p()
+        self.hbm = self.gdi32.CreateDIBSection(
+            self.hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(self.bits), None, 0
+        )
+        self.gdi32.SelectObject(self.hdc_mem, self.hbm)
+
+        self.pt_src = wintypes.POINT(0, 0)
+        self.size = wintypes.SIZE(width, height)
+        self.blend = _BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER, AC_SRC_ALPHA
+
+    def update(self, rgba_img: Image.Image, win_x: int, win_y: int):
+        raw = rgba_img.convert("RGBa").tobytes("raw", "BGRa")
+        ctypes.memmove(self.bits, raw, len(raw))
+        pt_dst = wintypes.POINT(int(win_x), int(win_y))
+        self.user32.UpdateLayeredWindow(
+            self.hwnd,
+            self.hdc_screen,
+            ctypes.byref(pt_dst),
+            ctypes.byref(self.size),
+            self.hdc_mem,
+            ctypes.byref(self.pt_src),
+            0,
+            ctypes.byref(self.blend),
+            2,  # ULW_ALPHA
+        )
+
+    def close(self):
+        try:
+            self.gdi32.DeleteObject(self.hbm)
+            self.gdi32.DeleteDC(self.hdc_mem)
+            self.user32.ReleaseDC(0, self.hdc_screen)
+        except Exception:
+            pass
 
 # 24-hour pond color keyframes: (hour, water_rgb, ripple_rgb, splash_rgb)
 TIME_KEYFRAMES = [
@@ -411,6 +494,71 @@ class ShootingStar:
         return self.age < self.max_age
 
 
+def apply_water_wobble(img: Image.Image, phase: float, mask_alpha: Image.Image) -> Image.Image:
+    """Apply the exact same sinusoidal horizontal row wobble used on water.png
+    to any water-surface reflection/shadow overlay, clipped to mask_alpha."""
+    w, h = img.size
+    wobbled = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    for y in range(h):
+        dx = int(round(math.sin(y * 0.16 + phase) * 1.5))
+        row = img.crop((0, y, w, y + 1))
+        wobbled.paste(row, (dx, y))
+    clipped = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    clipped.paste(wobbled, (0, 0), mask_alpha)
+    return clipped
+
+
+def make_sun_reflection_sprite(is_dawn: bool) -> Image.Image:
+    """Sculpted chunky pixel-art sun reflection matching the cloud art style."""
+    w, h = 72, 48
+    lw, lh = w // 2, h // 2
+    outer = Image.new("L", (lw, lh), 0)
+    od = ImageDraw.Draw(outer)
+    inner = Image.new("L", (lw, lh), 0)
+    idraw = ImageDraw.Draw(inner)
+
+    # Soft elongated reflection disc + organic lower shimmer lobe (half-res chunky pixels)
+    od.ellipse((4, 3, lw - 5, lh - 10), fill=255)
+    od.ellipse((8, lh // 2 - 2, lw - 9, lh - 3), fill=255)
+    od.ellipse((12, lh - 10, lw - 13, lh - 1), fill=255)
+
+    idraw.ellipse((9, 6, lw - 10, lh - 14), fill=255)
+    idraw.ellipse((13, lh // 2 - 2, lw - 14, lh - 7), fill=255)
+
+    if is_dawn:
+        col_outer = (255, 192, 186, 56)
+        col_inner = (255, 228, 206, 92)
+    else:
+        col_outer = (255, 168, 126, 62)
+        col_inner = (255, 222, 164, 98)
+
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    o_mask = outer.resize((w, h), Image.Resampling.NEAREST)
+    i_mask = inner.resize((w, h), Image.Resampling.NEAREST)
+    out.paste(Image.new("RGBA", (w, h), col_outer), (0, 0), o_mask)
+    core = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    core.paste(Image.new("RGBA", (w, h), col_inner), (0, 0), i_mask)
+    out.alpha_composite(core)
+    return out
+
+
+def make_window_edge_dither_mask(width: int, height: int, margin_x: int = 30, margin_y: int = 20) -> Image.Image:
+    """Solid 255 in the interior, Bayer-dithered fade ONLY along the window edges."""
+    mask = Image.new("L", (width, height), 255)
+    px = mask.load()
+    for y in range(height):
+        ey = min(y, height - 1 - y)
+        fy = ey / margin_y if ey < margin_y else 1.0
+        row_b = BAYER_4X4[y & 3]
+        for x in range(width):
+            ex = min(x, width - 1 - x)
+            fx = ex / margin_x if ex < margin_x else 1.0
+            edge_f = fx * fy
+            if edge_f < 1.0:
+                px[x, y] = 255 if edge_f > (row_b[x & 3] + 0.5) / 16.0 else 0
+    return mask
+
+
 def make_pixel_cloud_sprite(
     width: int,
     height: int,
@@ -466,79 +614,36 @@ BAYER_4X4 = (
 )
 
 
-def make_dithered_mist_sprite(
-    width: int,
-    height: int,
-    rgb: tuple[int, int, int],
-) -> Image.Image:
-    """Create a long, oldschool 1-bit Bayer-dithered pixel-art mist bank.
-    Every pixel is either 100% opaque (alpha=255) or 100% transparent (alpha=0),
-    so it never bleeds into the magenta transparent key outside the pond."""
-    # Build a smooth puff density field (0..1) from 6-8 overlapping elliptical puffs
-    n_puffs = random.randint(6, 8)
-    puffs = []
-    for i in range(n_puffs):
-        t = (i + 0.5) / n_puffs
-        arch = math.sin(t * math.pi)
-        cx = width * (0.12 + 0.76 * t) + random.uniform(-6, 6)
-        cy = height * (0.58 - 0.18 * arch) + random.uniform(-4, 4)
-        rx = width * random.uniform(0.14, 0.24) * (0.65 + 0.45 * arch)
-        ry = height * random.uniform(0.24, 0.40) * (0.65 + 0.45 * arch)
-        puffs.append((cx, cy, max(6.0, rx), max(4.0, ry)))
-
-    r, g, b = rgb
-    out = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    px = out.load()
-
-    for y in range(height):
-        row_b = BAYER_4X4[y & 3]
-        for x in range(width):
-            # Max radial falloff across puffs -> smooth organic cloud gradient
-            best = 0.0
-            for cx, cy, rx, ry in puffs:
-                d2 = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2
-                if d2 < 1.0:
-                    val = 1.0 - d2
-                    if val > best:
-                        best = val
-            if best > 0.04:
-                # Cap density at ~0.50 so even the core is airy checkerboard dither
-                density = best * 0.52
-                threshold = (row_b[x & 3] + 0.5) / 16.0
-                if density > threshold:
-                    px[x, y] = (r, g, b, 255)
-    return out
-
-
 class CloudBlob:
-    """Organic pixel-art cloud (shadow on pond or oldschool dithered mist across window)."""
+    """Slowly drifting organic pixel-art cloud (pond shadow or smooth translucent mist)."""
     def __init__(self, kind: str = "shadow", start_x: float | None = None):
         self.kind = kind
         if kind == "mist":
-            w = random.randint(180, 260)
-            h = random.randint(52, 82)
-            self.sprite = make_dithered_mist_sprite(w, h, (216, 228, 240))
-            self.vx = random.uniform(0.20, 0.36)
-            self.y = random.uniform(45.0, 155.0)
+            w = random.randint(175, 250)
+            h = random.randint(58, 90)
+            col = (224, 236, 248, random.randint(44, 62))
+            self.sprite = make_pixel_cloud_sprite(w, h, col)
+            self.vx = random.uniform(0.06, 0.13)
+            self.y = random.uniform(50.0, 155.0)
         else:
             w = random.randint(76, 124)
             h = random.randint(34, 56)
             col = (16, 28, 54, random.randint(34, 48))
             self.sprite = make_pixel_cloud_sprite(w, h, col)
-            self.vx = random.uniform(0.24, 0.44)
+            self.vx = random.uniform(0.07, 0.14)
             self.y = random.uniform(50.0, 145.0)
 
         self.w = w
         self.h = h
         self.x = start_x if start_x is not None else float(-w - 10)
-        self.vy = random.uniform(-0.02, 0.03)
+        self.vy = random.uniform(-0.01, 0.015)
 
     def update(self) -> bool:
         self.x += self.vx
         self.y += self.vy
         return self.x < W + 24
 
-    def composite_onto(self, target: Image.Image, fade_window_edges: bool = False):
+    def composite_onto(self, target: Image.Image):
         dx = int(self.x)
         dy = int(self.y - self.h / 2)
         src_x0 = max(0, -dx)
@@ -548,30 +653,7 @@ class CloudBlob:
         if src_x1 <= src_x0 or src_y1 <= src_y0:
             return
         crop = self.sprite.crop((src_x0, src_y0, src_x1, src_y1))
-        dst_x, dst_y = max(0, dx), max(0, dy)
-
-        if fade_window_edges:
-            # Dissolve dithered mist into sparser pixels near window edges (24px margin)
-            tw, th = target.size
-            cw, ch = crop.size
-            cpx = crop.load()
-            margin_x, margin_y = 28, 18
-            for ly in range(ch):
-                wy = dst_y + ly
-                ey = min(wy, th - 1 - wy)
-                fy = ey / margin_y if ey < margin_y else 1.0
-                row_b = BAYER_4X4[wy & 3]
-                for lx in range(cw):
-                    if cpx[lx, ly][3] == 0:
-                        continue
-                    wx = dst_x + lx
-                    ex = min(wx, tw - 1 - wx)
-                    fx = ex / margin_x if ex < margin_x else 1.0
-                    edge_f = fx * fy
-                    if edge_f < 1.0 and edge_f <= (row_b[wx & 3] + 0.5) / 16.0:
-                        cpx[lx, ly] = (0, 0, 0, 0)
-
-        target.alpha_composite(crop, (dst_x, dst_y))
+        target.alpha_composite(crop, (max(0, dx), max(0, dy)))
 
 
 class Firefly:
@@ -809,14 +891,23 @@ class PebblesApp:
         self.root = tk.Tk()
         self.root.title("Pebbles")
         self.root.overrideredirect(True)
-        self.root.wm_attributes("-transparentcolor", TRANSPARENT_KEY)
-        self.root.configure(bg=TRANSPARENT_KEY)
 
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        self.root.geometry(f"{WIN_W}x{WIN_H}+{sw - WIN_W - 40}+{sh - WIN_H - 80}")
+        self.win_x = sw - WIN_W - 40
+        self.win_y = sh - WIN_H - 80
+        self.root.geometry(f"{WIN_W}x{WIN_H}+{self.win_x}+{self.win_y}")
+        self.root.update_idletasks()
+
+        hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+        self.layered = LayeredWindowRenderer(hwnd, WIN_W, WIN_H)
         self.root.bind("<FocusIn>", lambda _e: self.send_to_desktop_bottom())
         self.root.after(50, self.send_to_desktop_bottom)
+
+        # Pre-render sculpted sun reflections (cloud style) & window-edge dither mask for mist
+        self.sun_dawn_sprite = make_sun_reflection_sprite(is_dawn=True)
+        self.sun_sunset_sprite = make_sun_reflection_sprite(is_dawn=False)
+        self.window_edge_dither_mask = make_window_edge_dither_mask(W, H, margin_x=30, margin_y=20)
 
         # Load pond assets
         self.water_raw = Image.open(os.path.join(POND_DIR, "water.png")).convert("RGBA")
@@ -920,8 +1011,8 @@ class PebblesApp:
         for _ in range(5):
             self.add_random_frog()
 
-        self.label = tk.Label(self.root, bg=TRANSPARENT_KEY, bd=0, highlightthickness=0)
-        self.label.pack()
+        self.label = tk.Label(self.root, width=WIN_W, height=WIN_H, bd=0, highlightthickness=0)
+        self.label.pack(fill="both", expand=True)
 
         self._drag_start = None
         self._moved = False
@@ -940,10 +1031,13 @@ class PebblesApp:
         self.menu.add_command(label="Reroll All Frogs", command=self.reroll_frogs)
         self.menu.add_command(label="Debug (Weather & Time)...", command=self.open_debug_window)
         self.menu.add_separator()
-        self.menu.add_command(label="Quit", command=self.root.destroy)
+        self.menu.add_command(label="Quit", command=self.quit_app)
 
-        self.photo = None
         self.loop()
+
+    def quit_app(self):
+        self.layered.close()
+        self.root.destroy()
 
     def current_hour(self) -> float:
         if self.override_hour is not None:
@@ -1179,7 +1273,7 @@ class PebblesApp:
             return
 
         self._active_frog = None
-        self._drag_start = (ev.x_root, ev.y_root, self.root.winfo_x(), self.root.winfo_y())
+        self._drag_start = (ev.x_root, ev.y_root, self.win_x, self.win_y)
         self._moved = False
 
     def on_lmb_drag(self, ev):
@@ -1199,7 +1293,9 @@ class PebblesApp:
         dx, dy = ev.x_root - sx, ev.y_root - sy
         if abs(dx) > 3 or abs(dy) > 3:
             self._moved = True
-        self.root.geometry(f"+{wx + dx}+{wy + dy}")
+        self.win_x = wx + dx
+        self.win_y = wy + dy
+        self.root.geometry(f"+{self.win_x}+{self.win_y}")
 
     def on_lmb_up(self, ev):
         if self._active_frog is not None:
@@ -1242,8 +1338,9 @@ class PebblesApp:
     def _is_water_pixel(self, x: int, y: int) -> bool:
         return 0 <= x < W and 0 <= y < H and self.water_px[x, y][3] > 200
 
-    def draw_water_atmosphere(self, canvas: Image.Image, hour: float):
-        """Draw time-of-day reflections clipped to the pond water surface."""
+    def draw_water_atmosphere(self, canvas: Image.Image, hour: float, wobble_phase: float):
+        """Draw time-of-day reflections & cloud shadows using the EXACT same water wobble
+        as water.png, clipped strictly to the pond water surface."""
         overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
 
@@ -1252,37 +1349,17 @@ class PebblesApp:
         is_night = hour >= 20.2 or hour < 4.8
         is_day = 7.8 < hour < 17.0
 
-        # 0. Passing sculpted pixel-art cloud shadows (clipped to water mask)
+        # 0. Passing sculpted pixel-art cloud shadows
         if self.show_cloud_shadows:
             for cs in self.cloud_shadows:
                 cs.composite_onto(overlay)
 
-        # 1. Dawn / Sunset shimmering sun reflection on water
+        # 1. Dawn / Sunset sculpted pixel-art sun reflection (same style as clouds)
         if is_dawn or is_sunset:
-            if is_dawn:
-                sun_x, sun_y = 220, 92
-                core_col = (255, 224, 198, 125)
-                glow_col = (255, 186, 178, 70)
-            else:
-                sun_x, sun_y = 115, 96
-                core_col = (255, 214, 152, 130)
-                glow_col = (255, 154, 126, 75)
-
-            # Soft glowing disc reflection + shimmering horizontal water bars
-            for dy in range(-14, 24, 2):
-                y = sun_y + dy
-                wobble = int(math.sin(self.tick_count * 0.12 + dy * 0.45) * 2.5)
-                if dy < 6:
-                    # Upper reflected sun disc
-                    half_w = max(2, int(math.sqrt(max(0, 14 * 14 - dy * dy)) * 1.15))
-                    col = core_col if abs(dy) < 8 else glow_col
-                else:
-                    # Shimmering reflection path below
-                    half_w = max(2, int((26 - dy) * 0.65))
-                    col = glow_col
-                x0 = sun_x - half_w + wobble
-                x1 = sun_x + half_w + wobble
-                draw.line((x0, y, x1, y), fill=col)
+            sun_spr = self.sun_dawn_sprite if is_dawn else self.sun_sunset_sprite
+            sx = 186 if is_dawn else 78
+            sy = 72 if is_dawn else 76
+            overlay.alpha_composite(sun_spr, (sx, sy))
 
         # 2. Daytime soft sun glints
         if is_day and self.show_glints:
@@ -1311,24 +1388,27 @@ class PebblesApp:
                         a = int(220 * fade * (1.0 - step / 5.0))
                         draw.point((px, py), fill=(245, 250, 255, a))
 
-        # Clip overlay strictly to pond water alpha mask
-        overlay_clipped = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        overlay_clipped.paste(overlay, (0, 0), self.water_alpha)
-        canvas.alpha_composite(overlay_clipped)
+        # Unified water wobble (same phase as water_frames!) + clip to pond alpha
+        wobbled = apply_water_wobble(overlay, wobble_phase, self.water_alpha)
+        canvas.alpha_composite(wobbled)
 
     def render_frame(self):
         hour = self.current_hour()
-        canvas = Image.new("RGBA", (W, H), (255, 0, 255, 255))
+        # True transparent canvas (alpha = 0, no magenta key!)
+        canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
 
         # Smoothly cycle through pre-cached wobbly water frames
         if self.water_frames:
-            w_idx = (self.tick_count // 10) % len(self.water_frames)
+            n_wf = len(self.water_frames)
+            w_idx = (self.tick_count // 10) % n_wf
+            wobble_phase = math.tau * w_idx / n_wf
             canvas.alpha_composite(self.water_frames[w_idx])
         else:
+            wobble_phase = 0.0
             canvas.alpha_composite(self.water_img)
 
-        # Time-of-day reflections & subtle wave mirage on water
-        self.draw_water_atmosphere(canvas, hour)
+        # Time-of-day reflections & cloud shadows with unified water wobble
+        self.draw_water_atmosphere(canvas, hour, wobble_phase)
 
         # Draw ripples (normal and large frog ripples)
         for rip in self.ripples:
@@ -1337,7 +1417,7 @@ class PebblesApp:
             rw, rh = fr.size
             canvas.alpha_composite(fr, (rip.x - rw // 2, rip.y - rh // 2))
 
-        # Draw rain splashes
+        # Draw water shimmers (splash.png)
         for sp in self.splashes:
             fr = self.splash_frames[sp.frame]
             sw, sh = fr.size
@@ -1359,12 +1439,16 @@ class PebblesApp:
                 ey = int(fy + 4 - emo.size[1] / 2)
                 canvas.alpha_composite(emo, (ex, ey))
 
-        # Oldschool 1-bit dithered mist clouds clipped smoothly at the WINDOW edges (not the lake!)
+        # Smooth translucent mist (no dithering inside!), dithered fade ONLY at window edges
         if self.show_mist and self.mist_clouds:
+            mist_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             for mc in self.mist_clouds:
-                mc.composite_onto(canvas, fade_window_edges=True)
+                mc.composite_onto(mist_layer)
+            mist_edged = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            mist_edged.paste(mist_layer, (0, 0), self.window_edge_dither_mask)
+            canvas.alpha_composite(mist_edged)
 
-        # Night fireflies floating above the pond (clipped to pond mask to avoid magenta halo)
+        # Night fireflies floating freely above the pond (true alpha glow!)
         if hour >= 20.2 or hour < 4.8:
             ff_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             fdraw = ImageDraw.Draw(ff_layer)
@@ -1375,13 +1459,10 @@ class PebblesApp:
                 a_core = int(130 + 125 * glow)
                 fdraw.rectangle((ix - 1, iy - 1, ix + 1, iy + 1), fill=(225, 255, 130, a_outer))
                 fdraw.point((ix, iy), fill=(255, 255, 210, a_core))
-            ff_clipped = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            ff_clipped.paste(ff_layer, (0, 0), self.water_alpha)
-            canvas.alpha_composite(ff_clipped)
+            canvas.alpha_composite(ff_layer)
 
-        scaled = canvas.resize((WIN_W, WIN_H), Image.Resampling.NEAREST).convert("RGB")
-        self.photo = ImageTk.PhotoImage(scaled)
-        self.label.configure(image=self.photo)
+        scaled = canvas.resize((WIN_W, WIN_H), Image.Resampling.NEAREST)
+        self.layered.update(scaled, self.win_x, self.win_y)
 
     def loop(self):
         self.tick_count += 1
