@@ -463,11 +463,11 @@ class CloudBlob:
     def __init__(self, kind: str = "shadow", start_x: float | None = None):
         self.kind = kind
         if kind == "mist":
-            w = random.randint(84, 136)
-            h = random.randint(34, 54)
-            col = (218, 232, 246, random.randint(28, 44))
+            w = random.randint(145, 215)
+            h = random.randint(62, 94)
+            col = (218, 232, 246, random.randint(36, 54))
             self.vx = random.uniform(0.18, 0.34)
-            self.y = random.uniform(35.0, 145.0)
+            self.y = random.uniform(55.0, 150.0)
         else:
             w = random.randint(76, 124)
             h = random.randint(34, 56)
@@ -1190,14 +1190,16 @@ class PebblesApp:
                 ey = int(fy + 4 - emo.size[1] / 2)
                 canvas.alpha_composite(emo, (ex, ey))
 
-        # Translucent drifting mist clouds during heavy rain
+        # Translucent drifting mist clouds during heavy rain (clipped to pond mask to avoid magenta bleed)
         if self.weather == "heavy_rain" and self.mist_clouds:
             mist_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             for mc in self.mist_clouds:
                 mc.composite_onto(mist_layer)
-            canvas.alpha_composite(mist_layer)
+            mist_clipped = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            mist_clipped.paste(mist_layer, (0, 0), self.water_alpha)
+            canvas.alpha_composite(mist_clipped)
 
-        # Night fireflies floating above the pond
+        # Night fireflies floating above the pond (clipped to pond mask to avoid magenta halo)
         if hour >= 20.2 or hour < 4.8:
             ff_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             fdraw = ImageDraw.Draw(ff_layer)
@@ -1208,7 +1210,9 @@ class PebblesApp:
                 a_core = int(130 + 125 * glow)
                 fdraw.rectangle((ix - 1, iy - 1, ix + 1, iy + 1), fill=(225, 255, 130, a_outer))
                 fdraw.point((ix, iy), fill=(255, 255, 210, a_core))
-            canvas.alpha_composite(ff_layer)
+            ff_clipped = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            ff_clipped.paste(ff_layer, (0, 0), self.water_alpha)
+            canvas.alpha_composite(ff_clipped)
 
         scaled = canvas.resize((WIN_W, WIN_H), Image.Resampling.NEAREST).convert("RGB")
         self.photo = ImageTk.PhotoImage(scaled)
