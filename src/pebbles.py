@@ -651,10 +651,12 @@ class PebblesApp:
         self.mouths = load_folder_images(os.path.join(FROG_DIR, "Mouth"))
         self.mutations = load_folder_images(os.path.join(FROG_DIR, "Mutation"))
 
-        # Load Pat emotion 4-frame 16x16 spritesheets (cropped to center & scaled 2x)
+        # Load Pat emotion 4-frame 16x16 spritesheets (cropped to center; heart 2.png stays 1x)
         self.pat_emotions: list[list[Image.Image]] = []
         if os.path.isdir(PAT_EFFECT_DIR):
-            for sheet in load_folder_images(PAT_EFFECT_DIR):
+            for path in sorted(glob.glob(os.path.join(PAT_EFFECT_DIR, "*.png"))):
+                fname = os.path.basename(path)
+                sheet = Image.open(path).convert("RGBA")
                 nf = max(1, sheet.size[0] // 16)
                 raw = [sheet.crop((i * 16, 0, (i + 1) * 16, 16)) for i in range(nf)]
                 x0, y0, x1, y1 = 16, 16, 0, 0
@@ -664,7 +666,8 @@ class PebblesApp:
                         x0, y0 = min(x0, bb[0]), min(y0, bb[1])
                         x1, y1 = max(x1, bb[2]), max(y1, bb[3])
                 if x1 > x0 and y1 > y0:
-                    cw, ch = (x1 - x0) * 2, (y1 - y0) * 2
+                    emo_scale = 1 if fname == "2.png" else 2
+                    cw, ch = (x1 - x0) * emo_scale, (y1 - y0) * emo_scale
                     frames = [
                         fr.crop((x0, y0, x1, y1)).resize((cw, ch), Image.Resampling.NEAREST)
                         for fr in raw
