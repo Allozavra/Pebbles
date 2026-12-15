@@ -172,6 +172,30 @@ def tint_grayscale(img: Image.Image, rgb: tuple[int, int, int], max_luma: int | 
     return out
 
 
+def tint_emotion_frame(
+    img: Image.Image,
+    palette: tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
+    has_two_tones: bool,
+) -> Image.Image:
+    """Colorize a Pat emotion silhouette/two-tone sprite using the frog's palette."""
+    c_prim, c_sec, c_acc = palette
+    src = img.convert("RGBA")
+    px = src.load()
+    w, h = src.size
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    opx = out.load()
+    for y in range(h):
+        for x in range(w):
+            r, _, _, a = px[x, y]
+            if a:
+                if has_two_tones:
+                    col = c_sec if r > 50 else c_acc
+                else:
+                    col = c_acc
+                opx[x, y] = (col[0], col[1], col[2], a)
+    return out
+
+
 def composite_frog_layers(
     body_img: Image.Image,
     body_max_luma: int,
@@ -747,13 +771,14 @@ class PebblesApp:
             body, self.body_max_luma, stencil, eyes, mouth, mutation, palette
         )
 
-        # Pick a random emotion and tint it with this frog's color pattern (accent color)
+        # Pick a random emotion and tint it with this frog's color pattern
         emotion_frames = []
         if self.pat_emotions:
             raw_frames = random.choice(self.pat_emotions)
-            max_l = max((get_max_luma(fr) for fr in raw_frames), default=255)
-            emotion_col = palette[2]  # Frog's harmonious accent color
-            emotion_frames = [tint_grayscale(fr, emotion_col, max_l) for fr in raw_frames]
+            has_two_tones = any(
+                r > 50 for fr in raw_frames for r, _, _, a in fr.getdata() if a > 0
+            )
+            emotion_frames = [tint_emotion_frame(fr, palette, has_two_tones) for fr in raw_frames]
 
         return body_layer, face_layer, emotion_frames
 
