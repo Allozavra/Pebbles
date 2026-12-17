@@ -14,6 +14,7 @@ import random
 import sys
 import time
 import tkinter as tk
+from tkinter import ttk
 from PIL import Image, ImageDraw
 
 if hasattr(sys, "_MEIPASS"):
@@ -766,6 +767,35 @@ class Frog:
         self.cursor_cooldown = 0
         self.interaction = "none"  # "none" | "pressed" | "dragged"
 
+        self.breath_frames: list[Image.Image] = []
+        self.squish_frame: Image.Image | None = None
+        self.drag_frame: Image.Image | None = None
+        self.frame_w = 40
+        self.frame_h = 40
+        self.rebuild_sprites(body_layer, face_layer, emotion_frames)
+
+    def set_personality(self, name: str):
+        for p in self.PERSONALITIES:
+            if p[0] == name:
+                pname, b_rng, i_rng, h_spd, h_arc, c_mode, s_chance = p
+                self.personality = pname
+                self.genome["personality"] = pname
+                self.breath_speed = random.uniform(*b_rng)
+                self.idle_range = i_rng
+                self.hop_speed = h_spd
+                self.hop_arc = h_arc
+                self.cursor_mode = c_mode
+                self.sleep_chance = s_chance
+                return
+
+    def rebuild_sprites(
+        self,
+        body_layer: Image.Image,
+        face_layer: Image.Image,
+        emotion_frames: list[Image.Image] | None = None,
+    ):
+        if emotion_frames is not None:
+            self.emotion_frames = emotion_frames
         bw, bh = body_layer.size
         self.frame_w = bw + 8
         self.frame_h = bh + 8
@@ -1097,6 +1127,7 @@ class PebblesApp:
         self.water_frames: list[Image.Image] = []
         self.ripple_color = (206, 244, 252)
         self.debug_win: tk.Toplevel | None = None
+        self.debug_selected_frog_id: str | None = None
         self.apply_time_of_day_colors()
 
         self.ripples: list[EffectAnim] = []
@@ -1200,10 +1231,24 @@ class PebblesApp:
         win.wm_attributes("-topmost", True)
         self.debug_win = win
 
-        pad = {"padx": 10, "pady": 4}
+        def on_close():
+            self.debug_selected_frog_id = None
+            win.destroy()
 
-        # --- Weather section (independent toggles) ---
-        wf = tk.LabelFrame(win, text="Weather", padx=8, pady=6)
+        win.protocol("WM_DELETE_WINDOW", on_close)
+
+        nb = ttk.Notebook(win)
+        nb.pack(fill="both", expand=True, padx=6, pady=6)
+
+        tab_wt = tk.Frame(nb)
+        tab_frogs = tk.Frame(nb)
+        nb.add(tab_wt, text="Weather & Time")
+        nb.add(tab_frogs, text="Frogs")
+
+        pad = {"padx": 8, "pady": 4}
+
+        # ================= TAB 1: WEATHER & TIME =================
+        wf = tk.LabelFrame(tab_wt, text="Weather", padx=8, pady=6)
         wf.pack(fill="x", **pad)
 
         rain_var = tk.StringVar(value=self.rain_level)
@@ -1233,7 +1278,7 @@ class PebblesApp:
                 self.mist_clouds.append(CloudBlob("mist", start_x=150.0))
             elif not self.show_mist:
                 self.mist_clouds.clear()
-        tk.Checkbutton(wf, text="Mist (Dithered)", variable=mist_var, command=on_mist).grid(
+        tk.Checkbutton(wf, text="Mist", variable=mist_var, command=on_mist).grid(
             row=2, column=0, columnspan=4, sticky="w"
         )
 
@@ -1260,8 +1305,7 @@ class PebblesApp:
             length=210, showvalue=False, variable=wind_var, command=on_wind,
         ).grid(row=6, column=0, columnspan=4, sticky="we")
 
-        # --- Time of Day section ---
-        tf = tk.LabelFrame(win, text="Time of Day", padx=8, pady=6)
+        tf = tk.LabelFrame(tab_wt, text="Time of Day", padx=8, pady=6)
         tf.pack(fill="x", **pad)
 
         auto_var = tk.BooleanVar(value=(self.override_hour is None))
@@ -1299,7 +1343,6 @@ class PebblesApp:
             length=210, showvalue=False, variable=hour_var, command=on_slider,
         ).pack(fill="x")
 
-        # Quick jump buttons for convenience
         qrow = tk.Frame(tf)
         qrow.pack(fill="x", pady=(4, 0))
         for lbl, hval in (("Dawn", 6.0), ("Day", 13.0), ("Sunset", 18.2), ("Night", 23.0)):
@@ -1309,24 +1352,231 @@ class PebblesApp:
                 self.set_override_hour(hv)
                 update_time_label()
             tk.Button(qrow, text=lbl, width=6, command=jump).pack(side="left", padx=2)
-
         update_time_label()
 
-        # --- Pond / Guests section ---
-        pf = tk.LabelFrame(win, text="Pond & Guests", padx=8, pady=6)
-        pf.pack(fill="x", **pad)
-        stats_lbl = tk.Label(pf, text="")
+        # ================= TAB 2: FROGS =================
+        act_f = tk.LabelFrame(tab_frogs, text="Pond", padx=8, pady=6)
+        act_f.pack(fill="x", **pad)
+        stats_lbl = tk.Label(act_f, text="")
         stats_lbl.pack(anchor="w")
+
+        btn_row = tk.Frame(act_f)
+        btn_row.pack(fill="x", pady=(4, 0))
+
+        sel_f = tk.LabelFrame(tab_frogs, text="Selected Frog (blinks in pond)", padx=8, pady=6)
+        sel_f.pack(fill="x", **pad)
+
+        frog_combo_var = tk.StringVar()
+        frog_combo = ttk.Combobox(sel_f, textvariable=frog_combo_var, state="readonly", width=26)
+        frog_combo.grid(row=0, column=0, columnspan=2, sticky="we", pady=(0, 6))
+
+        # Parameter variables
+        guest_var = tk.BooleanVar()
+        pers_var = tk.StringVar()
+        body_var = tk.StringVar()
+        stencil_var = tk.StringVar()
+        eyes_var = tk.StringVar()
+        mouth_var = tk.StringVar()
+        mut_var = tk.StringVar()
+        emo_var = tk.StringVar()
+        age_var = tk.DoubleVar(value=0.0)
+        bond_var = tk.DoubleVar(value=0.0)
+
+        pers_opts = [p[0] for p in Frog.PERSONALITIES]
+        body_opts = sorted(self.bodies.keys())
+        stencil_opts = sorted(self.stencils.keys())
+        eyes_opts = sorted(self.eyes.keys())
+        mouth_opts = sorted(self.mouths.keys())
+        mut_opts = ["None"] + sorted(self.mutations.keys())
+        emo_opts = ["None"] + sorted(self.pat_emotions.keys())
+
+        _loading_ui = [False]
+
+        def get_selected_frog() -> Frog | None:
+            if not self.debug_selected_frog_id:
+                return None
+            for f in self.frogs:
+                if f.genome.get("id") == self.debug_selected_frog_id and not f.leaving:
+                    return f
+            return None
+
+        def load_frog_into_ui(frog: Frog | None):
+            _loading_ui[0] = True
+            if frog is None:
+                guest_var.set(False)
+                pers_var.set("")
+                body_var.set("")
+                stencil_var.set("")
+                eyes_var.set("")
+                mouth_var.set("")
+                mut_var.set("None")
+                emo_var.set("None")
+                age_var.set(0.0)
+                bond_var.set(0.0)
+            else:
+                guest_var.set(frog.is_guest)
+                pers_var.set(frog.personality)
+                body_var.set(frog.genome.get("body", ""))
+                stencil_var.set(frog.genome.get("stencil", ""))
+                eyes_var.set(frog.genome.get("eyes", ""))
+                mouth_var.set(frog.genome.get("mouth", ""))
+                mut_var.set(frog.genome.get("mutation") or "None")
+                emo_var.set(frog.genome.get("emotion") or "None")
+                age_var.set(round(frog.residence_sec / 60.0, 1))
+                bond_var.set(round(frog.bond, 2))
+            _loading_ui[0] = False
+
+        def refresh_frog_list(select_id: str | None = None):
+            active = [f for f in self.frogs if not f.leaving]
+            labels = []
+            id_map = []
+            for idx, f in enumerate(active, start=1):
+                role = "Guest" if f.is_guest else "Resident"
+                labels.append(f"#{idx} ({role}, {f.personality})")
+                id_map.append(f.genome.get("id"))
+            frog_combo["values"] = labels
+            frog_combo._id_map = id_map  # type: ignore[attr-defined]
+
+            target_id = select_id or self.debug_selected_frog_id
+            if target_id in id_map:
+                pos = id_map.index(target_id)
+                frog_combo.current(pos)
+                self.debug_selected_frog_id = target_id
+                load_frog_into_ui(active[pos])
+            elif active:
+                frog_combo.current(0)
+                self.debug_selected_frog_id = id_map[0]
+                load_frog_into_ui(active[0])
+            else:
+                frog_combo_var.set("")
+                self.debug_selected_frog_id = None
+                load_frog_into_ui(None)
+
+        def on_frog_selected(_ev=None):
+            idx = frog_combo.current()
+            id_map = getattr(frog_combo, "_id_map", [])
+            if 0 <= idx < len(id_map):
+                self.debug_selected_frog_id = id_map[idx]
+                load_frog_into_ui(get_selected_frog())
+
+        frog_combo.bind("<<ComboboxSelected>>", on_frog_selected)
+
+        def apply_edits(_ev=None):
+            if _loading_ui[0]:
+                return
+            frog = get_selected_frog()
+            if frog is None:
+                return
+            frog.is_guest = guest_var.get()
+            if pers_var.get():
+                frog.set_personality(pers_var.get())
+            if body_var.get():
+                frog.genome["body"] = body_var.get()
+            if stencil_var.get():
+                frog.genome["stencil"] = stencil_var.get()
+            if eyes_var.get():
+                frog.genome["eyes"] = eyes_var.get()
+            if mouth_var.get():
+                frog.genome["mouth"] = mouth_var.get()
+            frog.genome["mutation"] = None if mut_var.get() == "None" else mut_var.get()
+            frog.genome["emotion"] = None if emo_var.get() == "None" else emo_var.get()
+            try:
+                frog.residence_sec = max(0.0, float(age_var.get()) * 60.0)
+            except Exception:
+                pass
+            frog.bond = max(0.0, min(1.0, float(bond_var.get())))
+            self.refresh_frog_visuals(frog)
+            self.save_state()
+            refresh_frog_list(frog.genome.get("id"))
+
+        def reroll_selected_palette():
+            frog = get_selected_frog()
+            if frog is None:
+                return
+            pal = generate_harmonious_palette()
+            frog.genome["palette"] = [list(c) for c in pal]
+            self.refresh_frog_visuals(frog)
+            self.save_state()
+
+        # Build parameter rows
+        tk.Checkbutton(sel_f, text="Is Guest", variable=guest_var, command=apply_edits).grid(
+            row=1, column=0, columnspan=2, sticky="w"
+        )
+
+        rows_spec = [
+            ("Personality:", pers_var, pers_opts),
+            ("Body:",        body_var, body_opts),
+            ("Color mask:",  stencil_var, stencil_opts),
+            ("Eyes:",        eyes_var, eyes_opts),
+            ("Mouth:",       mouth_var, mouth_opts),
+            ("Mutation:",    mut_var, mut_opts),
+            ("Emotion:",     emo_var, emo_opts),
+        ]
+        for r_idx, (lbl, var, opts) in enumerate(rows_spec, start=2):
+            tk.Label(sel_f, text=lbl).grid(row=r_idx, column=0, sticky="w", pady=1)
+            cb = ttk.Combobox(sel_f, textvariable=var, values=opts, state="readonly", width=15)
+            cb.grid(row=r_idx, column=1, sticky="we", pady=1)
+            cb.bind("<<ComboboxSelected>>", apply_edits)
+
+        # Age in pond (minutes) & Bond
+        age_row = 2 + len(rows_spec)
+        tk.Label(sel_f, text="Age (min):").grid(row=age_row, column=0, sticky="w", pady=2)
+        age_spin = tk.Spinbox(
+            sel_f, from_=0, to=99999, increment=10, textvariable=age_var, width=14, command=apply_edits
+        )
+        age_spin.grid(row=age_row, column=1, sticky="we", pady=2)
+        age_spin.bind("<Return>", apply_edits)
+        age_spin.bind("<FocusOut>", apply_edits)
+
+        tk.Label(sel_f, text="Bond:").grid(row=age_row + 1, column=0, sticky="w", pady=2)
+        tk.Scale(
+            sel_f, from_=0.0, to=1.0, resolution=0.05, orient="horizontal",
+            length=120, showvalue=True, variable=bond_var, command=lambda _v: apply_edits(),
+        ).grid(row=age_row + 1, column=1, sticky="we")
+
+        fbtn = tk.Frame(sel_f)
+        fbtn.grid(row=age_row + 2, column=0, columnspan=2, sticky="we", pady=(6, 0))
+        tk.Button(fbtn, text="Reroll Colors", command=reroll_selected_palette).pack(side="left", padx=2)
+        tk.Button(
+            fbtn, text="Emotion",
+            command=lambda: (get_selected_frog().trigger_emotion() if get_selected_frog() else None),
+        ).pack(side="left", padx=2)
+
+        def do_add_guest():
+            self.spawn_guest(force=True)
+            if self.frogs:
+                refresh_frog_list(self.frogs[-1].genome.get("id"))
+
+        def do_add_resident():
+            self.add_random_frog(save=True)
+            if self.frogs:
+                refresh_frog_list(self.frogs[-1].genome.get("id"))
+
+        def do_clear_all():
+            self.frogs.clear()
+            self.debug_selected_frog_id = None
+            self.save_state()
+            refresh_frog_list()
+
+        tk.Button(btn_row, text="+ Guest", command=do_add_guest).pack(side="left", padx=2)
+        tk.Button(btn_row, text="+ Resident", command=do_add_resident).pack(side="left", padx=2)
+        tk.Button(btn_row, text="Clear All", command=do_clear_all).pack(side="left", padx=2)
 
         def refresh_stats():
             if not win.winfo_exists():
                 return
             res_n = sum(1 for f in self.frogs if not f.is_guest and not f.leaving)
             gst_n = sum(1 for f in self.frogs if f.is_guest and not f.leaving)
-            stats_lbl.configure(text=f"Residents: {res_n} | Guests: {gst_n} | Memory: {len(self.memory)}/{MAX_MEMORY_FROGS}")
-            win.after(1000, refresh_stats)
+            stats_lbl.configure(
+                text=f"Residents: {res_n} | Guests: {gst_n} | Memory: {len(self.memory)}/{MAX_MEMORY_FROGS}"
+            )
+            if nb.index(nb.select()) == 0:
+                self.debug_selected_frog_id = None
+            elif self.debug_selected_frog_id is None and self.frogs:
+                refresh_frog_list()
+            win.after(600, refresh_stats)
 
-        tk.Button(pf, text="Spawn Guest Now", command=self.spawn_guest).pack(fill="x", pady=(4, 0))
+        refresh_frog_list()
         refresh_stats()
 
     def generate_random_genome(self) -> dict:
@@ -1462,10 +1712,33 @@ class PebblesApp:
             and self.water_px[ix, iy + 16][3] > 200
         )
 
-    def spawn_guest(self):
+    def refresh_frog_visuals(self, frog: Frog):
+        g = frog.genome
+        body = self.bodies.get(g.get("body")) or next(iter(self.bodies.values()))
+        stencil = self.stencils.get(g.get("stencil")) or next(iter(self.stencils.values()))
+        eyes = self.eyes.get(g.get("eyes")) or next(iter(self.eyes.values()))
+        mouth = self.mouths.get(g.get("mouth")) or next(iter(self.mouths.values()))
+        mut_k = g.get("mutation")
+        mutation = self.mutations.get(mut_k) if mut_k else None
+        raw_pal = g.get("palette")
+        palette = (tuple(raw_pal[0]), tuple(raw_pal[1]), tuple(raw_pal[2]))
+        body_layer, face_layer = composite_frog_layers(
+            body, self.body_max_luma, stencil, eyes, mouth, mutation, palette
+        )
+        emotion_frames = []
+        emo_k = g.get("emotion")
+        raw_frames = self.pat_emotions.get(emo_k) if emo_k else None
+        if raw_frames:
+            has_two_tones = any(
+                r > 50 for fr in raw_frames for r, _, _, a in fr.getdata() if a > 0
+            )
+            emotion_frames = [tint_emotion_frame(fr, palette, has_two_tones) for fr in raw_frames]
+        frog.rebuild_sprites(body_layer, face_layer, emotion_frames)
+
+    def spawn_guest(self, force: bool = False):
         """Spawn a visiting frog at the pond edge (either returning from memory or brand new)."""
         active_guests = sum(1 for f in self.frogs if f.is_guest and not f.leaving)
-        if active_guests >= 2 or not self.edge_spots:
+        if (not force and active_guests >= 2) or not self.edge_spots:
             return
 
         # Choose returning frog from memory (weighted by return_weight) or a fresh random frog
@@ -1730,7 +2003,21 @@ class PebblesApp:
             canvas.alpha_composite(sh, (int(frog.x - sh.size[0] / 2), int(frog.y + 4)))
 
             fspr, fx, fy = frog.current_sprite_and_pos()
-            canvas.alpha_composite(fspr, (fx, fy))
+            # Blink selected frog in Debug -> Frogs tab
+            if (
+                self.debug_selected_frog_id is not None
+                and frog.genome.get("id") == self.debug_selected_frog_id
+                and (self.tick_count // 6) % 2 == 0
+            ):
+                # Subtle bright blink (semi-transparent white tint over opaque frog pixels)
+                blink = Image.new("RGBA", fspr.size, (255, 255, 255, 95))
+                masked = Image.new("RGBA", fspr.size, (0, 0, 0, 0))
+                masked.paste(blink, (0, 0), fspr.split()[3])
+                hi = fspr.copy()
+                hi.alpha_composite(masked)
+                canvas.alpha_composite(hi, (fx, fy))
+            else:
+                canvas.alpha_composite(fspr, (fx, fy))
 
             # Subtle wordless shimmer dot above visiting guests
             if frog.is_guest and not frog.leaving:
