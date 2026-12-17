@@ -1,0 +1,32 @@
+GIMP Palette
+Name: Pebbles Tech Palette
+Columns: 4
+#
+# Pebbles Technical Palette (5 rows x 4 tones)
+# Columns: 1=Highlight, 2=Base, 3=Shadow, 4=Outline/Deep
+#
+# Row 1: PRIMARY (Main body color)
+255 158 158	Primary Highlight
+224  90  90	Primary Base
+168  50  50	Primary Shadow
+ 94  25  25	Primary Outline
+# Row 2: SECONDARY (Belly, spots, secondary pattern)
+168 240 168	Secondary Highlight
+ 84 196 104	Secondary Base
+ 43 138  68	Secondary Shadow
+ 22  77  40	Secondary Outline
+# Row 3: ACCENT (Mutations, bright features)
+158 232 255	Accent Highlight
+ 71 168 232	Accent Base
+ 38 104 168	Accent Shadow
+ 20  54  94	Accent Outline
+# Row 4: DETAIL (Extra accent: cheeks, eye color, 2nd mutation tone)
+255 242 158	Detail Highlight
+232 196  71	Detail Base
+176 136  36	Detail Shadow
+102  75  18	Detail Outline
+# Row 5: FIXED (Never recolored: pure highlights, sclera, pupils, mouth)
+255 255 255	Fixed White
+200 204 212	Fixed Light
+ 70  75  88	Fixed Dark
+ 26  28  36	Fixed Black
