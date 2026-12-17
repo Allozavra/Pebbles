@@ -130,92 +130,132 @@ TIME_KEYFRAMES = [
 ]
 
 
-def _hsv_rgb(h: float, s: float, v: float) -> tuple[int, int, int]:
-    r, g, b = colorsys.hsv_to_rgb(h % 1.0, max(0.0, min(1.0, s)), max(0.0, min(1.0, v)))
-    return int(r * 255), int(g * 255), int(b * 255)
+# Exact lookup table for art/pebbles_tech.gpl -> (channel_idx 0..3, tone_idx 0..3)
+# Channels: 0=Primary, 1=Secondary, 2=Accent, 3=Detail.
+# Tones:    0=Highlight, 1=Base, 2=Shadow, 3=Outline/Deep.
+# Row 5 (Fixed) & any unlisted RGB (e.g. tongue red) stay untouched!
+TECH_PALETTE: dict[tuple[int, int, int], tuple[int, int]] = {
+    # Row 1: Primary (Leaf/Sage Green)
+    (194, 232, 155): (0, 0),
+    (118, 184, 108): (0, 1),
+    ( 68, 130,  90): (0, 2),
+    ( 36,  74,  60): (0, 3),
+    # Row 2: Secondary (Warm Cream/Sand)
+    (255, 247, 214): (1, 0),
+    (242, 216, 155): (1, 1),
+    (201, 158, 103): (1, 2),
+    (125,  87,  56): (1, 3),
+    # Row 3: Accent (Soft Coral/Berry)
+    (255, 181, 168): (2, 0),
+    (230, 110, 103): (2, 1),
+    (240, 120, 113): (2, 1),  # Slight variant in Color stencil -> Accent Base
+    (173,  62,  79): (2, 2),
+    ( 94,  32,  52): (2, 3),
+    # Row 4: Detail (Sky/Periwinkle)
+    (205, 232, 255): (3, 0),
+    (125, 178, 232): (3, 1),
+    ( 77, 116, 184): (3, 2),
+    ( 45,  63, 115): (3, 3),
+}
+
+# Hand-crafted 4-tone pixel-art color ramps: (Highlight, Base, Shadow, Outline)
+# Each ramp has intentional hue-shifting from warm light to cool/deep shadow.
+COLOR_RAMPS: dict[str, tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = {
+    # Greens
+    "leaf":       ((194, 232, 155), (118, 184, 108), ( 68, 130,  90), ( 36,  74,  60)),
+    "mint":       ((202, 248, 224), (118, 214, 178), ( 62, 156, 140), ( 32,  86,  86)),
+    "moss":       ((184, 212, 142), (126, 158,  92), ( 78, 108,  72), ( 42,  62,  48)),
+    "jade":       ((156, 232, 206), ( 72, 178, 156), ( 40, 118, 118), ( 22,  66,  74)),
+    "lime":       ((226, 246, 148), (166, 214,  88), ( 98, 156,  68), ( 50,  88,  46)),
+    # Warm & Earthy
+    "cream":      ((255, 247, 214), (242, 216, 155), (201, 158, 103), (125,  87,  56)),
+    "peach":      ((255, 222, 198), (246, 166, 138), (204, 106,  98), (122,  54,  62)),
+    "coral":      ((255, 181, 168), (230, 110, 103), (173,  62,  79), ( 94,  32,  52)),
+    "strawberry": ((255, 190, 206), (238, 114, 146), (178,  64, 106), (102,  32,  66)),
+    "terracotta": ((244, 184, 144), (208, 118,  82), (154,  70,  58), ( 88,  38,  38)),
+    "honey":      ((255, 238, 162), (244, 194,  82), (202, 132,  54), (118,  68,  34)),
+    "apricot":    ((255, 214, 156), (246, 154,  84), (198,  94,  62), (114,  48,  42)),
+    "cinnamon":   ((218, 176, 144), (168, 118,  88), (116,  74,  62), ( 68,  42,  40)),
+    "sand":       ((242, 232, 206), (208, 192, 158), (156, 136, 110), ( 92,  76,  64)),
+    # Cool & Dreamy
+    "sky":        ((205, 232, 255), (125, 178, 232), ( 77, 116, 184), ( 45,  63, 115)),
+    "lagoon":     ((172, 238, 248), ( 84, 194, 218), ( 48, 130, 168), ( 28,  72, 108)),
+    "cobalt":     ((164, 202, 255), ( 88, 136, 224), ( 56,  84, 168), ( 34,  46, 104)),
+    "lavender":   ((228, 208, 255), (178, 146, 228), (122,  92, 178), ( 68,  48, 112)),
+    "lilac":      ((248, 206, 242), (218, 148, 208), (162,  92, 160), ( 92,  48,  98)),
+    "plum":       ((198, 156, 206), (138,  88, 154), ( 90,  52, 110), ( 50,  28,  68)),
+    "midnight":   ((138, 164, 218), ( 78, 102, 162), ( 48,  64, 116), ( 28,  36,  72)),
+    # Neutrals
+    "pebble":     ((218, 222, 218), (164, 170, 168), (112, 118, 122), ( 62,  66,  74)),
+    "pearl":      ((255, 253, 248), (232, 228, 222), (186, 180, 182), (116, 108, 118)),
+    "charcoal":   ((142, 146, 158), ( 94,  98, 112), ( 60,  62,  76), ( 34,  34,  46)),
+}
+
+RAMP_GROUPS = {
+    "light":   ["cream", "sand", "pearl", "mint", "peach", "honey", "sky", "lavender", "lilac", "lime"],
+    "mid":     ["leaf", "jade", "moss", "coral", "strawberry", "terracotta", "apricot", "lagoon", "cobalt", "pebble", "cinnamon"],
+    "dark":    ["midnight", "plum", "charcoal", "moss", "cinnamon", "cobalt", "jade"],
+    "accents": ["coral", "strawberry", "honey", "apricot", "peach", "sky", "lagoon", "lavender", "lilac", "mint", "lime", "cream"],
+    "details": ["sky", "honey", "coral", "mint", "lavender", "apricot", "strawberry", "lagoon", "cream", "lime"],
+}
 
 
-def _shade_hue_shifted(rgb: tuple[int, int, int], shade_factor: float) -> tuple[int, int, int]:
-    """Pixel-art hue-shifted shading: shifts shadow hue slightly toward cool indigo (0.72)
-    and boosts saturation so warm colors stay rich instead of turning muddy brown/grey."""
-    if shade_factor >= 0.98:
-        return rgb
-    darkness = max(0.0, 1.0 - shade_factor)
-    h, s, v = colorsys.rgb_to_hsv(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0)
+def generate_frog_ramp_names() -> list[str]:
+    """Pick 4 cohesive, artist-curated color ramps [Primary, Secondary, Accent, Detail]
+    so every frog looks hand-painted with clear contrast and zero muddy colors."""
+    # Occasional iconic default frog palette
+    if random.random() < 0.08:
+        return ["leaf", "cream", "coral", "sky"]
 
-    # Shortest angular direction toward deep indigo (0.72)
-    target_h = 0.72
-    diff = (target_h - h + 0.5) % 1.0 - 0.5
-    h_new = (h + diff * darkness * 0.22) % 1.0
-    s_new = min(0.95, s + darkness * 0.16)
-    v_new = max(0.08, v * (0.28 + 0.72 * shade_factor))
-    return _hsv_rgb(h_new, s_new, v_new)
+    # Pick primary across rich, light, and deep frogs
+    tier = random.choices(("mid", "light", "dark"), weights=(55, 25, 20))[0]
+    p_name = random.choice(RAMP_GROUPS[tier])
 
-
-def generate_harmonious_palette() -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]:
-    """Generate a harmonious 3-color frog palette (Monochrome/Dyad/Triad)
-    with balanced warm/cool hues and clean tonal moods."""
-    # Balance warm (coral/red/orange/peach/gold/warm-yellow) vs full wheel
-    if random.random() < 0.45:
-        base_h = random.uniform(-0.07, 0.17) % 1.0
+    # Pair secondary for crisp contrast against primary
+    if tier == "light":
+        sec_pool = [r for r in RAMP_GROUPS["mid"] + RAMP_GROUPS["dark"] if r != p_name]
+    elif tier == "dark":
+        sec_pool = [r for r in RAMP_GROUPS["light"] + ["coral", "lagoon", "apricot"] if r != p_name]
     else:
-        base_h = random.random()
+        # Mid primary looks super cozy with light/cream or contrasting accent secondary
+        sec_pool = [r for r in RAMP_GROUPS["light"] + ["cream", "cream", "pearl", "peach"] if r != p_name]
+    s_name = random.choice(sec_pool)
 
-    mood = random.choices(
-        ("vivid", "clean", "light", "muted", "dark"),
-        weights=(30, 28, 18, 12, 12),
-    )[0]
-    scheme = random.choices(
-        ("analogous", "monochrome", "soft_contrast", "triad"),
-        weights=(40, 28, 22, 10),
-    )[0]
+    # Pick vibrant distinct accent (for mutations & 3rd pattern color)
+    acc_pool = [r for r in RAMP_GROUPS["accents"] if r not in (p_name, s_name)]
+    a_name = random.choice(acc_pool)
 
-    if mood == "vivid":
-        base_s = random.uniform(0.55, 0.80)
-        base_v = random.uniform(0.82, 0.98)
-        s2_mul, v2_off = 0.72, +0.08
-        s3_mul, v3_off = 1.05, +0.02
-    elif mood == "clean":
-        base_s = random.uniform(0.40, 0.65)
-        base_v = random.uniform(0.84, 0.98)
-        s2_mul, v2_off = 0.75, +0.08
-        s3_mul, v3_off = 1.12, -0.06
-    elif mood == "light":
-        base_s = random.uniform(0.18, 0.38)
-        base_v = random.uniform(0.88, 0.99)
-        s2_mul, v2_off = 1.20, -0.08
-        s3_mul, v3_off = 1.35, -0.12
-    elif mood == "muted":
-        base_s = random.uniform(0.14, 0.34)
-        base_v = random.uniform(0.58, 0.80)
-        s2_mul, v2_off = 0.85, +0.12
-        s3_mul, v3_off = 1.15, -0.10
-    else:  # dark
-        base_s = random.uniform(0.35, 0.65)
-        base_v = random.uniform(0.38, 0.58)
-        s2_mul, v2_off = 0.82, +0.18
-        s3_mul, v3_off = 1.08, +0.22
+    # Pick bright legible detail (for eyes & fine accents)
+    det_pool = [r for r in RAMP_GROUPS["details"] if r not in (p_name,)]
+    d_name = random.choice(det_pool)
 
-    direction = random.choice((-1.0, 1.0))
-    if scheme == "monochrome":
-        h2 = base_h + random.uniform(-0.025, 0.025)
-        h3 = base_h + random.uniform(-0.04, 0.04)
-    elif scheme == "analogous":
-        # Neighboring hues (+25..55 deg): cohesive & natural, never clashing red+green
-        h2 = base_h + direction * random.uniform(0.07, 0.14)
-        h3 = base_h - direction * random.uniform(0.08, 0.16)
-    elif scheme == "soft_contrast":
-        # Main & secondary are analogous; only the 3rd accent / mutation pops!
-        h2 = base_h + direction * random.uniform(0.05, 0.11)
-        h3 = base_h + 0.5 + direction * random.uniform(-0.08, 0.08)
-    else:  # triad
-        h2 = base_h + 1.0 / 3.0
-        h3 = base_h + 2.0 / 3.0
+    return [p_name, s_name, a_name, d_name]
 
-    c1 = _hsv_rgb(base_h, base_s, base_v)
-    c2 = _hsv_rgb(h2, min(0.90, base_s * s2_mul), max(0.28, min(0.99, base_v + v2_off)))
-    c3 = _hsv_rgb(h3, min(0.92, base_s * s3_mul), max(0.28, min(0.99, base_v + v3_off)))
-    return c1, c2, c3
+
+def remap_tech_sprite(
+    img: Image.Image,
+    ramps: tuple[tuple, tuple, tuple, tuple],
+) -> Image.Image:
+    """Remap any sprite painted with art/pebbles_tech.gpl to the frog's 4 color ramps.
+    Fixed Row-5 colors and unlisted colors (like tongue red) stay untouched."""
+    src = img.convert("RGBA")
+    px = src.load()
+    w, h = src.size
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    opx = out.load()
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            if not a:
+                continue
+            hit = TECH_PALETTE.get((r, g, b))
+            if hit is not None:
+                ch, tone = hit
+                nr, ng, nb = ramps[ch][tone]
+                opx[x, y] = (nr, ng, nb, a)
+            else:
+                opx[x, y] = (r, g, b, a)
+    return out
 
 
 def _lerp_rgb(c1: tuple[int, int, int], c2: tuple[int, int, int], t: float) -> tuple[int, int, int]:
@@ -321,55 +361,55 @@ def tint_emotion_frame(
 
 def composite_frog_layers(
     body_img: Image.Image,
-    body_max_luma: int,
-    stencil_img: Image.Image,
+    pattern_img: Image.Image,
     eyes_img: Image.Image,
     mouth_img: Image.Image,
     mutation_img: Image.Image | None,
-    palette: tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]],
+    ramps: tuple[tuple, tuple, tuple, tuple],
 ) -> tuple[Image.Image, Image.Image]:
-    """Return (body_and_mutation_layer, crisp_face_layer) so face never distorts on breath."""
-    c_prim, c_sec, c_acc = palette
+    """Composite a frog painted with art/pebbles_tech.gpl:
+    - Body supplies silhouette, outline (tone 3), and shading tone (0..2).
+    - Color pattern switches the channel (Primary/Secondary/Accent/Detail) while
+      inheriting Body's exact lighting tone and clipping cleanly inside Body.
+    - Mutation, Eyes, and Mouth remap all 4 tech-palette channels while preserving Fixed colors.
+    Returns (body_and_mutation_layer, crisp_face_layer)."""
     w, h = body_img.size
     bpx = body_img.convert("RGBA").load()
-    spx = stencil_img.convert("RGBA").load()
+    ppx = pattern_img.convert("RGBA").load()
 
     body_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     fpx = body_layer.load()
 
-    shade_cache: dict[tuple[tuple[int, int, int], int], tuple[int, int, int]] = {}
     for y in range(h):
         for x in range(w):
-            br, _, _, ba = bpx[x, y]
+            br, bg, bb, ba = bpx[x, y]
             if not ba:
                 continue
-            sr, sg, sb, sa = spx[x, y]
-            if sa:
-                if sr > 180 and sg < 100 and sb < 100:
-                    col = c_prim
-                elif sg > 180 and sr < 100 and sb < 100:
-                    col = c_sec
-                elif sb > 180 and sg > 180:
-                    col = c_acc
-                else:
-                    col = c_prim
-            else:
-                col = c_prim
-            key = (col, br)
-            shaded = shade_cache.get(key)
-            if shaded is None:
-                f = min(1.0, br / body_max_luma)
-                shaded = _shade_hue_shifted(col, f)
-                shade_cache[key] = shaded
-            fpx[x, y] = (shaded[0], shaded[1], shaded[2], ba)
+            b_hit = TECH_PALETTE.get((br, bg, bb))
+            if b_hit is None:
+                fpx[x, y] = (br, bg, bb, ba)
+                continue
+
+            ch, tone = b_hit
+            # Keep outer Body outline (tone 3) unified in Primary Outline;
+            # interior pixels (Highlight/Base/Shadow) inherit channel from Color pattern.
+            if tone != 3:
+                pr, pg, pb, pa = ppx[x, y]
+                if pa:
+                    p_hit = TECH_PALETTE.get((pr, pg, pb))
+                    if p_hit is not None:
+                        ch = p_hit[0]
+
+            nr, ng, nb = ramps[ch][tone]
+            fpx[x, y] = (nr, ng, nb, ba)
 
     if mutation_img is not None:
-        mut_colored = tint_grayscale(mutation_img, c_acc)
-        body_layer.alpha_composite(mut_colored)
+        mut_remapped = remap_tech_sprite(mutation_img, ramps)
+        body_layer.alpha_composite(mut_remapped)
 
     face_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    face_layer.alpha_composite(eyes_img.convert("RGBA"))
-    face_layer.alpha_composite(mouth_img.convert("RGBA"))
+    face_layer.alpha_composite(remap_tech_sprite(eyes_img, ramps))
+    face_layer.alpha_composite(remap_tech_sprite(mouth_img, ramps))
 
     return body_layer, face_layer
 
@@ -1379,6 +1419,10 @@ class PebblesApp:
         mouth_var = tk.StringVar()
         mut_var = tk.StringVar()
         emo_var = tk.StringVar()
+        ramp_p_var = tk.StringVar()
+        ramp_s_var = tk.StringVar()
+        ramp_a_var = tk.StringVar()
+        ramp_d_var = tk.StringVar()
         age_var = tk.DoubleVar(value=0.0)
         bond_var = tk.DoubleVar(value=0.0)
 
@@ -1389,6 +1433,7 @@ class PebblesApp:
         mouth_opts = sorted(self.mouths.keys())
         mut_opts = ["None"] + sorted(self.mutations.keys())
         emo_opts = ["None"] + sorted(self.pat_emotions.keys())
+        ramp_opts = sorted(COLOR_RAMPS.keys())
 
         _loading_ui = [False]
 
@@ -1411,6 +1456,10 @@ class PebblesApp:
                 mouth_var.set("")
                 mut_var.set("None")
                 emo_var.set("None")
+                ramp_p_var.set("")
+                ramp_s_var.set("")
+                ramp_a_var.set("")
+                ramp_d_var.set("")
                 age_var.set(0.0)
                 bond_var.set(0.0)
             else:
@@ -1422,6 +1471,11 @@ class PebblesApp:
                 mouth_var.set(frog.genome.get("mouth", ""))
                 mut_var.set(frog.genome.get("mutation") or "None")
                 emo_var.set(frog.genome.get("emotion") or "None")
+                rnames = frog.genome.get("ramps") or ["leaf", "cream", "coral", "sky"]
+                ramp_p_var.set(rnames[0])
+                ramp_s_var.set(rnames[1])
+                ramp_a_var.set(rnames[2])
+                ramp_d_var.set(rnames[3])
                 age_var.set(round(frog.residence_sec / 60.0, 1))
                 bond_var.set(round(frog.bond, 2))
             _loading_ui[0] = False
@@ -1480,6 +1534,8 @@ class PebblesApp:
                 frog.genome["mouth"] = mouth_var.get()
             frog.genome["mutation"] = None if mut_var.get() == "None" else mut_var.get()
             frog.genome["emotion"] = None if emo_var.get() == "None" else emo_var.get()
+            if ramp_p_var.get() and ramp_s_var.get() and ramp_a_var.get() and ramp_d_var.get():
+                frog.genome["ramps"] = [ramp_p_var.get(), ramp_s_var.get(), ramp_a_var.get(), ramp_d_var.get()]
             try:
                 frog.residence_sec = max(0.0, float(age_var.get()) * 60.0)
             except Exception:
@@ -1493,10 +1549,10 @@ class PebblesApp:
             frog = get_selected_frog()
             if frog is None:
                 return
-            pal = generate_harmonious_palette()
-            frog.genome["palette"] = [list(c) for c in pal]
+            frog.genome["ramps"] = generate_frog_ramp_names()
             self.refresh_frog_visuals(frog)
             self.save_state()
+            load_frog_into_ui(frog)
 
         # Build parameter rows
         tk.Checkbutton(sel_f, text="Is Guest", variable=guest_var, command=apply_edits).grid(
@@ -1511,6 +1567,10 @@ class PebblesApp:
             ("Mouth:",       mouth_var, mouth_opts),
             ("Mutation:",    mut_var, mut_opts),
             ("Emotion:",     emo_var, emo_opts),
+            ("Primary:",     ramp_p_var, ramp_opts),
+            ("Secondary:",   ramp_s_var, ramp_opts),
+            ("Accent:",      ramp_a_var, ramp_opts),
+            ("Detail:",      ramp_d_var, ramp_opts),
         ]
         for r_idx, (lbl, var, opts) in enumerate(rows_spec, start=2):
             tk.Label(sel_f, text=lbl).grid(row=r_idx, column=0, sticky="w", pady=1)
@@ -1579,6 +1639,18 @@ class PebblesApp:
         refresh_frog_list()
         refresh_stats()
 
+    def resolve_ramps(self, genome: dict) -> tuple[tuple, tuple, tuple, tuple]:
+        names = genome.get("ramps")
+        if not (isinstance(names, list) and len(names) == 4 and all(n in COLOR_RAMPS for n in names)):
+            names = generate_frog_ramp_names()
+            genome["ramps"] = names
+        return (
+            COLOR_RAMPS[names[0]],
+            COLOR_RAMPS[names[1]],
+            COLOR_RAMPS[names[2]],
+            COLOR_RAMPS[names[3]],
+        )
+
     def generate_random_genome(self) -> dict:
         body_k = random.choice(list(self.bodies.keys()))
         stencil_k = random.choice(list(self.stencils.keys()))
@@ -1586,7 +1658,6 @@ class PebblesApp:
         mouth_k = random.choice(list(self.mouths.keys()))
         mut_k = random.choice(list(self.mutations.keys())) if (self.mutations and random.random() < 0.45) else None
         emo_k = random.choice(list(self.pat_emotions.keys())) if self.pat_emotions else None
-        palette = generate_harmonious_palette()
         return {
             "id": f"{int(time.time() * 1000)}_{random.randint(100, 999)}",
             "body": body_k,
@@ -1595,7 +1666,7 @@ class PebblesApp:
             "mouth": mouth_k,
             "mutation": mut_k,
             "emotion": emo_k,
-            "palette": [list(c) for c in palette],
+            "ramps": generate_frog_ramp_names(),
             "residence_sec": 0.0,
             "bond": 0.0,
         }
@@ -1608,15 +1679,9 @@ class PebblesApp:
         mut_k = genome.get("mutation")
         mutation = self.mutations.get(mut_k) if mut_k else None
 
-        raw_pal = genome.get("palette")
-        if raw_pal and len(raw_pal) == 3:
-            palette = (tuple(raw_pal[0]), tuple(raw_pal[1]), tuple(raw_pal[2]))
-        else:
-            palette = generate_harmonious_palette()
-            genome["palette"] = [list(c) for c in palette]
-
+        ramps = self.resolve_ramps(genome)
         body_layer, face_layer = composite_frog_layers(
-            body, self.body_max_luma, stencil, eyes, mouth, mutation, palette
+            body, stencil, eyes, mouth, mutation, ramps
         )
 
         emotion_frames = []
@@ -1627,10 +1692,11 @@ class PebblesApp:
             genome["emotion"] = emo_k
             raw_frames = self.pat_emotions[emo_k]
         if raw_frames:
+            emo_pal = (ramps[0][1], ramps[1][1], ramps[2][1])
             has_two_tones = any(
                 r > 50 for fr in raw_frames for r, _, _, a in fr.getdata() if a > 0
             )
-            emotion_frames = [tint_emotion_frame(fr, palette, has_two_tones) for fr in raw_frames]
+            emotion_frames = [tint_emotion_frame(fr, emo_pal, has_two_tones) for fr in raw_frames]
 
         return Frog(body_layer, face_layer, x, y, emotion_frames, genome=genome, is_guest=is_guest)
 
@@ -1720,19 +1786,19 @@ class PebblesApp:
         mouth = self.mouths.get(g.get("mouth")) or next(iter(self.mouths.values()))
         mut_k = g.get("mutation")
         mutation = self.mutations.get(mut_k) if mut_k else None
-        raw_pal = g.get("palette")
-        palette = (tuple(raw_pal[0]), tuple(raw_pal[1]), tuple(raw_pal[2]))
+        ramps = self.resolve_ramps(g)
         body_layer, face_layer = composite_frog_layers(
-            body, self.body_max_luma, stencil, eyes, mouth, mutation, palette
+            body, stencil, eyes, mouth, mutation, ramps
         )
         emotion_frames = []
         emo_k = g.get("emotion")
         raw_frames = self.pat_emotions.get(emo_k) if emo_k else None
         if raw_frames:
+            emo_pal = (ramps[0][1], ramps[1][1], ramps[2][1])
             has_two_tones = any(
                 r > 50 for fr in raw_frames for r, _, _, a in fr.getdata() if a > 0
             )
-            emotion_frames = [tint_emotion_frame(fr, palette, has_two_tones) for fr in raw_frames]
+            emotion_frames = [tint_emotion_frame(fr, emo_pal, has_two_tones) for fr in raw_frames]
         frog.rebuild_sprites(body_layer, face_layer, emotion_frames)
 
     def spawn_guest(self, force: bool = False):
