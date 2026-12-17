@@ -7,10 +7,12 @@ import ctypes
 from ctypes import wintypes
 from datetime import datetime
 import glob
+import json
 import math
 import os
 import random
 import sys
+import time
 import tkinter as tk
 from PIL import Image, ImageDraw
 
@@ -22,6 +24,11 @@ ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 FROG_DIR = os.path.join(ASSETS_DIR, "frog")
 POND_DIR = os.path.join(ASSETS_DIR, "pond")
 PAT_EFFECT_DIR = os.path.join(ASSETS_DIR, "effects", "pat")
+
+SAVE_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Pebbles")
+SAVE_PATH = os.path.join(SAVE_DIR, "pond_state.json")
+MAX_MEMORY_FROGS = 60
+MAX_RESIDENTS = 8
 
 SCALE = 1.5
 W, H = 320, 200
@@ -366,9 +373,9 @@ def composite_frog_layers(
     return body_layer, face_layer
 
 
-def load_folder_images(path: str) -> list[Image.Image]:
+def load_folder_images_named(path: str) -> dict[str, Image.Image]:
     files = sorted(glob.glob(os.path.join(path, "*.png")))
-    return [Image.open(p).convert("RGBA") for p in files]
+    return {os.path.basename(p): Image.open(p).convert("RGBA") for p in files}
 
 
 def extract_effect_frames(sheet: Image.Image) -> list[Image.Image]:
@@ -705,6 +712,8 @@ class Frog:
         x: float,
         y: float,
         emotion_frames: list[Image.Image] | None = None,
+        genome: dict | None = None,
+        is_guest: bool = False,
     ):
         self.x = x
         self.y = y
@@ -715,15 +724,34 @@ class Frog:
         self.start_x = x
         self.start_y = y
 
+        # Persistent genome & guest/resident state
+        self.genome = genome or {}
+        self.is_guest = is_guest
+        self.leaving = False
+        self.gone = False
+        self.guest_timer = random.randint(1200, 2600) if is_guest else 0  # ~55-120s
+        self.residence_sec = float(self.genome.get("residence_sec", 0.0))
+        self.bond = float(self.genome.get("bond", 0.0))
+
         # Emotion animation (played above head when patted/clicked)
         self.emotion_frames = emotion_frames or []
         self.emotion_active = False
         self.emotion_frame = 0
         self.emotion_tick = 0
 
-        # Assign random personality
-        name, b_rng, i_rng, h_spd, h_arc, c_mode, s_chance = random.choice(self.PERSONALITIES)
+        # Assign personality from genome or random
+        preset = None
+        saved_p = self.genome.get("personality")
+        if saved_p:
+            for p in self.PERSONALITIES:
+                if p[0] == saved_p:
+                    preset = p
+                    break
+        if preset is None:
+            preset = random.choice(self.PERSONALITIES)
+        name, b_rng, i_rng, h_spd, h_arc, c_mode, s_chance = preset
         self.personality = name
+        self.genome["personality"] = name
         self.breath_phase = random.uniform(0, math.tau)
         self.breath_speed = random.uniform(*b_rng)
         self.idle_range = i_rng
@@ -792,12 +820,56 @@ class Frog:
         self.hop_t = 0.0
         self.hopping = True
 
+    def start_leave(self, target_x: float, target_y: float):
+        self.leaving = True
+        self.sleeping = False
+        self.interaction = "none"
+        self.start_x, self.start_y = self.x, self.y
+        self.target_x, self.target_y = target_x, target_y
+        self.hop_t = 0.0
+        self.hopping = True
+
+    def to_save_dict(self) -> dict:
+        d = dict(self.genome)
+        d["x"] = round(self.x, 1)
+        d["y"] = round(self.y, 1)
+        d["residence_sec"] = round(self.residence_sec, 1)
+        d["bond"] = round(self.bond, 4)
+        return d
+
     def update(
         self,
         valid_spots: list[tuple[int, int]],
         spawn_ripple_cb,
         cursor_pos: tuple[float, float] | None = None,
+        dt_sec: float = 0.045,
     ):
+        if self.leaving:
+            self.hop_t += 0.07
+            if self.hop_t >= 1.0:
+                self.x = self.target_x
+                self.y = self.target_y
+                self.gone = True
+            else:
+                t = self.hop_t
+                self.x = self.start_x + (self.target_x - self.start_x) * t
+                self.y = self.start_y + (self.target_y - self.start_y) * t
+            return
+
+        if not self.is_guest:
+            self.residence_sec += dt_sec
+            # Bond grows gently over hours of residence
+            self.bond = min(1.0, self.bond + dt_sec / 7200.0)
+        elif self.interaction == "none":
+            self.guest_timer -= 1
+            if self.guest_timer <= 0:
+                # Quietly hop off toward nearest screen/pond edge
+                dx = -30.0 if self.x < W / 2 else 30.0
+                dy = -16.0 if self.y < H / 2 else 16.0
+                spawn_ripple_cb(int(self.x), int(self.y))
+                self.start_leave(self.x + dx, self.y + dy)
+                return
+
         if self.interaction != "none":
             return
 
@@ -928,16 +1000,17 @@ class PebblesApp:
         self.shadow_normal = make_shadow_sprite(16, 6, 72)
         self.shadow_air = make_shadow_sprite(12, 4, 46)
 
-        # Load frog assets
-        self.bodies = load_folder_images(os.path.join(FROG_DIR, "Body"))
-        self.body_max_luma = get_max_luma(self.bodies[0]) if self.bodies else 255
-        self.stencils = load_folder_images(os.path.join(FROG_DIR, "Color"))
-        self.eyes = load_folder_images(os.path.join(FROG_DIR, "Eyes"))
-        self.mouths = load_folder_images(os.path.join(FROG_DIR, "Mouth"))
-        self.mutations = load_folder_images(os.path.join(FROG_DIR, "Mutation"))
+        # Load frog assets by filename for stable persistence
+        self.bodies = load_folder_images_named(os.path.join(FROG_DIR, "Body"))
+        first_body = next(iter(self.bodies.values()), None)
+        self.body_max_luma = get_max_luma(first_body) if first_body else 255
+        self.stencils = load_folder_images_named(os.path.join(FROG_DIR, "Color"))
+        self.eyes = load_folder_images_named(os.path.join(FROG_DIR, "Eyes"))
+        self.mouths = load_folder_images_named(os.path.join(FROG_DIR, "Mouth"))
+        self.mutations = load_folder_images_named(os.path.join(FROG_DIR, "Mutation"))
 
-        # Load Pat emotion 4-frame 16x16 spritesheets (cropped to center; heart 2.png stays 1x)
-        self.pat_emotions: list[list[Image.Image]] = []
+        # Load Pat emotion 4-frame 16x16 spritesheets by filename (heart 2.png stays 1x)
+        self.pat_emotions: dict[str, list[Image.Image]] = {}
         if os.path.isdir(PAT_EFFECT_DIR):
             for path in sorted(glob.glob(os.path.join(PAT_EFFECT_DIR, "*.png"))):
                 fname = os.path.basename(path)
@@ -957,11 +1030,13 @@ class PebblesApp:
                         fr.crop((x0, y0, x1, y1)).resize((cw, ch), Image.Resampling.NEAREST)
                         for fr in raw
                     ]
-                    self.pat_emotions.append(frames)
+                    self.pat_emotions[fname] = frames
 
-        # Precompute interior water coordinates (margin keeps ripples/splashes off the edges)
+        # Precompute water coordinates: interior spots (residents) & edge spots (guests)
         self.water_spots = []
         self.frog_spots = []
+        self.interior_spots = []
+        self.edge_spots = []
         for y in range(20, H - 20, 4):
             for x in range(20, W - 20, 4):
                 if (
@@ -973,6 +1048,21 @@ class PebblesApp:
                 ):
                     self.water_spots.append((x, y))
                     self.frog_spots.append((x, y))
+                    is_deep = (
+                        x >= 36 and x <= W - 36 and y >= 30 and y <= H - 30
+                        and self.water_px[x - 28, y][3] > 200
+                        and self.water_px[x + 28, y][3] > 200
+                        and self.water_px[x, y - 20][3] > 200
+                        and self.water_px[x, y + 20][3] > 200
+                    )
+                    if is_deep:
+                        self.interior_spots.append((x, y))
+                    else:
+                        self.edge_spots.append((x, y))
+        if not self.interior_spots:
+            self.interior_spots = list(self.frog_spots)
+        if not self.edge_spots:
+            self.edge_spots = list(self.frog_spots)
 
         # Fixed star reflection positions inside the pond
         self.stars: list[tuple[int, int, float, float]] = []
@@ -1012,8 +1102,14 @@ class PebblesApp:
         self.ripples: list[EffectAnim] = []
         self.splashes: list[EffectAnim] = []
         self.frogs: list[Frog] = []
-        for _ in range(5):
-            self.add_random_frog()
+        self.memory: list[dict] = []  # Remembered released frogs (capped at MAX_MEMORY_FROGS)
+        self.guest_spawn_timer = random.randint(450, 900)  # First guest arrives in ~20-40s
+        self.autosave_timer = 1200
+
+        if not self.load_state():
+            for _ in range(4):
+                self.add_random_frog(save=False)
+            self.save_state()
 
         self.label = tk.Label(self.root, width=WIN_W, height=WIN_H, bd=0, highlightthickness=0)
         self.label.pack(fill="both", expand=True)
@@ -1040,6 +1136,7 @@ class PebblesApp:
         self.loop()
 
     def quit_app(self):
+        self.save_state()
         self.layered.close()
         self.root.destroy()
 
@@ -1215,41 +1312,197 @@ class PebblesApp:
 
         update_time_label()
 
-    def make_random_frog_layers(self):
-        body = random.choice(self.bodies)
-        stencil = random.choice(self.stencils)
-        eyes = random.choice(self.eyes)
-        mouth = random.choice(self.mouths)
-        mutation = random.choice(self.mutations) if (self.mutations and random.random() < 0.45) else None
+        # --- Pond / Guests section ---
+        pf = tk.LabelFrame(win, text="Pond & Guests", padx=8, pady=6)
+        pf.pack(fill="x", **pad)
+        stats_lbl = tk.Label(pf, text="")
+        stats_lbl.pack(anchor="w")
+
+        def refresh_stats():
+            if not win.winfo_exists():
+                return
+            res_n = sum(1 for f in self.frogs if not f.is_guest and not f.leaving)
+            gst_n = sum(1 for f in self.frogs if f.is_guest and not f.leaving)
+            stats_lbl.configure(text=f"Residents: {res_n} | Guests: {gst_n} | Memory: {len(self.memory)}/{MAX_MEMORY_FROGS}")
+            win.after(1000, refresh_stats)
+
+        tk.Button(pf, text="Spawn Guest Now", command=self.spawn_guest).pack(fill="x", pady=(4, 0))
+        refresh_stats()
+
+    def generate_random_genome(self) -> dict:
+        body_k = random.choice(list(self.bodies.keys()))
+        stencil_k = random.choice(list(self.stencils.keys()))
+        eyes_k = random.choice(list(self.eyes.keys()))
+        mouth_k = random.choice(list(self.mouths.keys()))
+        mut_k = random.choice(list(self.mutations.keys())) if (self.mutations and random.random() < 0.45) else None
+        emo_k = random.choice(list(self.pat_emotions.keys())) if self.pat_emotions else None
         palette = generate_harmonious_palette()
+        return {
+            "id": f"{int(time.time() * 1000)}_{random.randint(100, 999)}",
+            "body": body_k,
+            "stencil": stencil_k,
+            "eyes": eyes_k,
+            "mouth": mouth_k,
+            "mutation": mut_k,
+            "emotion": emo_k,
+            "palette": [list(c) for c in palette],
+            "residence_sec": 0.0,
+            "bond": 0.0,
+        }
+
+    def build_frog_from_genome(self, genome: dict, x: float, y: float, is_guest: bool = False) -> Frog:
+        body = self.bodies.get(genome.get("body")) or next(iter(self.bodies.values()))
+        stencil = self.stencils.get(genome.get("stencil")) or next(iter(self.stencils.values()))
+        eyes = self.eyes.get(genome.get("eyes")) or next(iter(self.eyes.values()))
+        mouth = self.mouths.get(genome.get("mouth")) or next(iter(self.mouths.values()))
+        mut_k = genome.get("mutation")
+        mutation = self.mutations.get(mut_k) if mut_k else None
+
+        raw_pal = genome.get("palette")
+        if raw_pal and len(raw_pal) == 3:
+            palette = (tuple(raw_pal[0]), tuple(raw_pal[1]), tuple(raw_pal[2]))
+        else:
+            palette = generate_harmonious_palette()
+            genome["palette"] = [list(c) for c in palette]
+
         body_layer, face_layer = composite_frog_layers(
             body, self.body_max_luma, stencil, eyes, mouth, mutation, palette
         )
 
-        # Pick a random emotion and tint it with this frog's color pattern
         emotion_frames = []
-        if self.pat_emotions:
-            raw_frames = random.choice(self.pat_emotions)
+        emo_k = genome.get("emotion")
+        raw_frames = self.pat_emotions.get(emo_k) if emo_k else None
+        if raw_frames is None and self.pat_emotions:
+            emo_k = random.choice(list(self.pat_emotions.keys()))
+            genome["emotion"] = emo_k
+            raw_frames = self.pat_emotions[emo_k]
+        if raw_frames:
             has_two_tones = any(
                 r > 50 for fr in raw_frames for r, _, _, a in fr.getdata() if a > 0
             )
             emotion_frames = [tint_emotion_frame(fr, palette, has_two_tones) for fr in raw_frames]
 
-        return body_layer, face_layer, emotion_frames
+        return Frog(body_layer, face_layer, x, y, emotion_frames, genome=genome, is_guest=is_guest)
 
-    def add_random_frog(self):
-        if not self.frog_spots:
+    def save_state(self):
+        try:
+            os.makedirs(SAVE_DIR, exist_ok=True)
+            residents = [f.to_save_dict() for f in self.frogs if not f.is_guest and not f.leaving]
+            payload = {
+                "win_x": self.win_x,
+                "win_y": self.win_y,
+                "residents": residents,
+                "memory": self.memory[:MAX_MEMORY_FROGS],
+            }
+            with open(SAVE_PATH, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def load_state(self) -> bool:
+        if not os.path.isfile(SAVE_PATH):
+            return False
+        try:
+            with open(SAVE_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data.get("win_x"), int) and isinstance(data.get("win_y"), int):
+                self.win_x = data["win_x"]
+                self.win_y = data["win_y"]
+                self.root.geometry(f"{WIN_W}x{WIN_H}+{self.win_x}+{self.win_y}")
+            self.memory = list(data.get("memory", []))[:MAX_MEMORY_FROGS]
+            for g in data.get("residents", []):
+                x = float(g.get("x", W / 2))
+                y = float(g.get("y", H / 2))
+                if not self._is_water_pixel(int(x), int(y)):
+                    x, y = random.choice(self.interior_spots)
+                self.frogs.append(self.build_frog_from_genome(g, float(x), float(y), is_guest=False))
+            return len(self.frogs) > 0
+        except Exception:
+            return False
+
+    def remember_released_frog(self, frog: Frog):
+        """Store a released resident in bounded pond memory; longer stay = higher return weight."""
+        if frog.residence_sec < 20.0 and frog.bond < 0.01:
             return
-        x, y = random.choice(self.frog_spots)
-        body_layer, face_layer, emotion_frames = self.make_random_frog_layers()
-        self.frogs.append(Frog(body_layer, face_layer, float(x), float(y), emotion_frames))
-        self.spawn_ripple(x, y)
+        entry = frog.to_save_dict()
+        # Return weight grows with residence time & bond (0.25 .. 1.0)
+        entry["return_weight"] = round(min(1.0, 0.25 + frog.residence_sec / 1800.0 + frog.bond * 0.5), 4)
+        fid = entry.get("id")
+        self.memory = [m for m in self.memory if m.get("id") != fid]
+        self.memory.append(entry)
+        # Keep memory bounded by dropping the lowest-weight entries
+        self.memory.sort(key=lambda m: m.get("return_weight", 0.0), reverse=True)
+        self.memory = self.memory[:MAX_MEMORY_FROGS]
+
+    def decay_memory_frog(self, frog: Frog):
+        """If a returning guest is not kept, gradually fade its return probability."""
+        fid = frog.genome.get("id")
+        if not fid:
+            return
+        updated = []
+        for m in self.memory:
+            if m.get("id") == fid:
+                w = m.get("return_weight", 0.25) * 0.65
+                if w >= 0.08:
+                    m = dict(m)
+                    m["return_weight"] = round(w, 4)
+                    updated.append(m)
+            else:
+                updated.append(m)
+        self.memory = updated
+
+    def _is_interior_point(self, x: float, y: float) -> bool:
+        ix, iy = int(x), int(y)
+        return (
+            34 <= ix <= W - 34 and 28 <= iy <= H - 28
+            and self.water_px[ix, iy][3] > 200
+            and self.water_px[ix - 24, iy][3] > 200
+            and self.water_px[ix + 24, iy][3] > 200
+            and self.water_px[ix, iy - 16][3] > 200
+            and self.water_px[ix, iy + 16][3] > 200
+        )
+
+    def spawn_guest(self):
+        """Spawn a visiting frog at the pond edge (either returning from memory or brand new)."""
+        active_guests = sum(1 for f in self.frogs if f.is_guest and not f.leaving)
+        if active_guests >= 2 or not self.edge_spots:
+            return
+
+        # Choose returning frog from memory (weighted by return_weight) or a fresh random frog
+        active_ids = {f.genome.get("id") for f in self.frogs}
+        candidates = [m for m in self.memory if m.get("id") not in active_ids]
+        genome = None
+        if candidates:
+            max_w = max(m.get("return_weight", 0.2) for m in candidates)
+            return_chance = min(0.60, 0.20 + max_w * 0.40)
+            if random.random() < return_chance:
+                weights = [max(0.05, m.get("return_weight", 0.2)) for m in candidates]
+                genome = dict(random.choices(candidates, weights=weights, k=1)[0])
+
+        if genome is None:
+            genome = self.generate_random_genome()
+
+        x, y = random.choice(self.edge_spots)
+        guest = self.build_frog_from_genome(genome, float(x), float(y), is_guest=True)
+        self.frogs.append(guest)
+        self.spawn_frog_ripple(x, y)
+
+    def add_random_frog(self, save: bool = True):
+        if not self.interior_spots:
+            return
+        x, y = random.choice(self.interior_spots)
+        genome = self.generate_random_genome()
+        self.frogs.append(self.build_frog_from_genome(genome, float(x), float(y), is_guest=False))
+        self.spawn_frog_ripple(x, y)
+        if save:
+            self.save_state()
 
     def reroll_frogs(self):
-        count = max(1, len(self.frogs))
+        count = max(1, sum(1 for f in self.frogs if not f.is_guest))
         self.frogs.clear()
         for _ in range(count):
-            self.add_random_frog()
+            self.add_random_frog(save=False)
+        self.save_state()
 
     def spawn_ripple(self, x: int, y: int, big: bool = False):
         self.ripples.append(EffectAnim(x, y, speed=random.randint(2, 3), big=big))
@@ -1282,12 +1535,14 @@ class PebblesApp:
         px = ev.x / SCALE
         py = ev.y / SCALE
         frog = self.find_frog_at(px, py)
-        if frog is not None:
+        if frog is not None and not frog.leaving:
             self._active_frog = frog
             self._frog_press_pos = (ev.x, ev.y)
             frog.hopping = False
             frog.wake_up()
             frog.trigger_emotion()
+            if not frog.is_guest:
+                frog.bond = min(1.0, frog.bond + 0.02)
             self.spawn_frog_ripple(int(frog.x), int(frog.y))
             frog.interaction = "pressed"
             self._drag_start = None
@@ -1325,6 +1580,28 @@ class PebblesApp:
             frog.interaction = "none"
             frog.idle_timer = random.randint(90, 240)
             if was_dragged:
+                if not self._is_water_pixel(int(frog.x), int(frog.y)):
+                    # Dragged past the pond shore -> release frog!
+                    dx = -28.0 if frog.x < W / 2 else 28.0
+                    dy = -14.0 if frog.y < H / 2 else 14.0
+                    if frog.is_guest:
+                        self.decay_memory_frog(frog)
+                    else:
+                        self.remember_released_frog(frog)
+                    self.spawn_frog_ripple(int(frog.x), int(frog.y))
+                    frog.start_leave(frog.x + dx, frog.y + dy)
+                    self.save_state()
+                    self._active_frog = None
+                    return
+                elif frog.is_guest and self._is_interior_point(frog.x, frog.y):
+                    # Guest dragged into the pond interior -> keep as resident!
+                    res_count = sum(1 for f in self.frogs if not f.is_guest and not f.leaving)
+                    if res_count < MAX_RESIDENTS:
+                        frog.is_guest = False
+                        fid = frog.genome.get("id")
+                        self.memory = [m for m in self.memory if m.get("id") != fid]
+                        frog.trigger_emotion()
+                        self.save_state()
                 nx, ny = self.nearest_water_spot(frog.x, frog.y)
                 frog.x, frog.y = float(nx), float(ny)
             self.spawn_frog_ripple(int(frog.x), int(frog.y))
@@ -1335,6 +1612,8 @@ class PebblesApp:
             px = int(ev.x / SCALE)
             py = int(ev.y / SCALE)
             self.spawn_ripple(px, py)
+        else:
+            self.save_state()
         self._drag_start = None
         self.send_to_desktop_bottom()
 
@@ -1453,6 +1732,18 @@ class PebblesApp:
             fspr, fx, fy = frog.current_sprite_and_pos()
             canvas.alpha_composite(fspr, (fx, fy))
 
+            # Subtle wordless shimmer dot above visiting guests
+            if frog.is_guest and not frog.leaving:
+                pulse = (math.sin(self.tick_count * 0.14 + frog.breath_phase) + 1.0) * 0.5
+                a_dot = int(90 + 135 * pulse)
+                dx_g = int(frog.x)
+                dy_g = int(fy + 1)
+                if 0 <= dx_g < W and 0 <= dy_g < H:
+                    dot_layer = Image.new("RGBA", (3, 3), (0, 0, 0, 0))
+                    dd = ImageDraw.Draw(dot_layer)
+                    dd.point((1, 1), fill=(240, 250, 255, a_dot))
+                    canvas.alpha_composite(dot_layer, (max(0, dx_g - 1), max(0, dy_g - 1)))
+
             # Draw active pat emotion centered above the frog's head
             if frog.emotion_active and frog.emotion_frame < len(frog.emotion_frames):
                 emo = frog.emotion_frames[frog.emotion_frame]
@@ -1551,9 +1842,30 @@ class PebblesApp:
         n_sp = len(self.splash_frames)
         self.splashes = [s for s in self.splashes if s.update(n_sp)]
 
+        # Periodic guest arrival & autosave
+        self.guest_spawn_timer -= 1
+        if self.guest_spawn_timer <= 0:
+            self.guest_spawn_timer = random.randint(1200, 2600)
+            if sum(1 for f in self.frogs if f.is_guest and not f.leaving) < 1:
+                self.spawn_guest()
+
+        self.autosave_timer -= 1
+        if self.autosave_timer <= 0:
+            self.autosave_timer = 1300
+            self.save_state()
+
+        still_here = []
         for frog in self.frogs:
             frog.update_emotion()
-            frog.update(self.frog_spots, self.spawn_frog_ripple, self.cursor_pos)
+            spots = self.edge_spots if frog.is_guest else self.interior_spots
+            frog.update(spots, self.spawn_frog_ripple, self.cursor_pos)
+            if frog.gone:
+                if frog.is_guest:
+                    self.decay_memory_frog(frog)
+                    self.save_state()
+            else:
+                still_here.append(frog)
+        self.frogs = still_here
 
         self.render_frame()
         self.root.after(45, self.loop)
